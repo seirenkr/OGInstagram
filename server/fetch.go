@@ -38,6 +38,8 @@ type fetchSpec struct {
 	advisory        bool
 	maxBytes        int
 	dcRecheck       func(body string) bool
+	dcLite          *fetchSpec
+	dcLiteBody      func(out string) (body string, answered bool)
 	recheckSoftFail bool
 	ipv6Budget      time.Duration
 	dcTimeout       time.Duration
@@ -205,7 +207,28 @@ func webLoggedOutSpec(shortcode string) fetchSpec {
 	}
 	spec := loggedOutQuerySpec("post", "PolarisLoggedOutDesktopWWWPostRootContentQuery", instagramWebLoggedOutDocID, map[string]any{"media_id": pk})
 	spec.dcRecheck = mutedMusic
+	lite := liteQuerySpec("", "PolarisOwnerToTimelineMediaLoggedOutQuery", ownerTimelineDocID, map[string]any{
+		"owner_id": "0", "additional_media_to_fetch": []string{pk},
+		"__relay_internal__pv__PolarisProductTagIndicatorEnabledrelayprovider":  false,
+		"__relay_internal__pv__PolarisShortDramaEnabledrelayprovider":           false,
+		"__relay_internal__pv__PolarisThreadsStyleCommentsEnabledrelayprovider": false,
+	})
+	spec.dcLite = &lite
+	spec.dcLiteBody = func(out string) (string, bool) { return ownerTimelineBody(out, pk) }
 	return spec
+}
+
+func ownerTimelineBody(out, pk string) (string, bool) {
+	edges := gjson.Get(out, "data.xdt_get_owner_to_timeline_media_logged_out.edges")
+	if !edges.IsArray() {
+		return "", false
+	}
+	for _, e := range edges.Array() {
+		if node := e.Get("node"); node.Get("pk").String() == pk {
+			return `{"data":{"xig_polaris_media":{"if_not_gated_logged_out":` + node.Raw + `}}}`, true
+		}
+	}
+	return "", true
 }
 
 type stagedSource[T any] struct {
@@ -441,6 +464,11 @@ func (a *App) fetchViaProxySource(ctx context.Context, spec fetchSpec) (int, str
 }
 
 func (a *App) fetchDC(ctx context.Context, spec fetchSpec, limit, hungAfter time.Duration) (int, string, *AppError) {
+	if spec.dcLite != nil {
+		if out, ok := a.fetchDCLite(ctx, spec, limit, hungAfter); ok {
+			return http.StatusOK, out, nil
+		}
+	}
 	if spec.advisory {
 		return a.fetchOn(ctx, a.pool, spec, limit, hungAfter)
 	}
@@ -459,6 +487,32 @@ func (a *App) fetchDC(ctx context.Context, spec fetchSpec, limit, hungAfter time
 		gate.ok(spec.operation, started)
 	}
 	return status, out, err
+}
+
+func (a *App) fetchDCLite(ctx context.Context, spec fetchSpec, limit, hungAfter time.Duration) (string, bool) {
+	lite := *spec.dcLite
+	lite.operation = spec.operation + "_lite"
+	gate := a.dcGate(lite.operation)
+	if !gate.allow() {
+		return "", false
+	}
+	started := time.Now()
+	_, out, err := a.fetchOn(ctx, a.pool, lite, limit, hungAfter)
+	if err != nil {
+		if err.Ephemeral {
+			gate.release(started)
+		} else {
+			gate.fail(lite.operation)
+		}
+		return "", false
+	}
+	body, answered := spec.dcLiteBody(out)
+	if !answered {
+		gate.fail(lite.operation)
+		return "", false
+	}
+	gate.ok(lite.operation, started)
+	return body, body != ""
 }
 
 func (a *App) fetchOn(ctx context.Context, pool *SessionPool, spec fetchSpec, attemptTimeout, hungAfter time.Duration) (status int, out string, ferr *AppError) {
@@ -603,6 +657,22 @@ func loggedOutQuerySpec(operation, friendlyName, docID string, variables any) fe
 			"Content-Type":       "application/x-www-form-urlencoded",
 			"X-FB-Friendly-Name": friendlyName,
 			"X-FB-LSD":           lsd,
+		},
+	}
+}
+
+// Only for queries without @module: i. ignores the resource bitmaps.
+func liteQuerySpec(operation, friendlyName, docID string, variables any) fetchSpec {
+	encoded, _ := json.Marshal(variables)
+	return fetchSpec{
+		operation: operation, method: http.MethodPost, subject: "Instagram", expectJSON: true, interpret: graphQLJSON,
+		url:  instagramLiteOrigin + "/api/graphql/",
+		body: url.Values{"variables": {string(encoded)}, "doc_id": {docID}}.Encode(),
+		headers: map[string]string{
+			"User-Agent":         "Mozilla/5.0",
+			"Accept":             "*/*",
+			"Content-Type":       "application/x-www-form-urlencoded",
+			"X-FB-Friendly-Name": friendlyName,
 		},
 	}
 }

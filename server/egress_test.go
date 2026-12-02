@@ -66,7 +66,10 @@ func fallbackApp(fn func(*http.Request) (int, string)) (a *App, v6Calls, dcCalls
 		}
 		return reply(status, body), nil
 	})}
-	dc := &http.Client{Transport: roundTripFunc(func(*http.Request) (*http.Response, error) {
+	dc := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host == "i.instagram.com" {
+			return reply(200, liteEmpty), nil
+		}
 		dcCalls.Add(1)
 		return reply(200, `{"data":{"ok":true}}`), nil
 	})}
@@ -85,6 +88,9 @@ func TestDCGatePausesAnOperationEveryExitRefuses(t *testing.T) {
 	var calls atomic.Int32
 	var recovered atomic.Bool
 	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if r.URL.Host == "i.instagram.com" && strings.Contains(r.Header.Get("X-FB-Friendly-Name"), "OwnerToTimeline") {
+			return mediaTestResponse(r, 200, nil, []byte(liteEmpty)), nil
+		}
 		calls.Add(1)
 		body := `{"data":{"ok":true}}`
 		if !recovered.Load() && strings.Contains(r.Header.Get("X-FB-Friendly-Name"), "PostRootContent") {
@@ -110,7 +116,7 @@ func TestDCGatePausesAnOperationEveryExitRefuses(t *testing.T) {
 	if calls.Load() != ipv6Window {
 		t.Fatalf("DC calls = %d; want the pause after %d refusals in a row", calls.Load(), ipv6Window)
 	}
-	if _, _, err := a.fetchViaProxy(context.Background(), loggedOutQuerySpec("profile", "Profile", profileRootDocID, nil)); err != nil {
+	if _, _, err := a.fetchViaProxy(context.Background(), liteQuerySpec("profile", "Profile", profileRootDocID, nil)); err != nil {
 		t.Fatalf("another operation failed while post was paused: %v", err)
 	}
 	recovered.Store(true)
@@ -394,5 +400,50 @@ func TestWithheldStoryIsFinalUntilThePathLooksClosed(t *testing.T) {
 	a := newApp(Config{}, &SessionPool{sessions: []*Session{{name: "us-1", client: client}}}, offloadSigner{})
 	if _, err := a.getStory(context.Background(), "someone", "4011387627600768522", nil); err == nil || err.Code != errorCodeMediaNotFound || helpers.Load() != 0 {
 		t.Fatalf("err = %v, helper calls = %d; want a final miss without the helper", err, helpers.Load())
+	}
+}
+
+func TestDCLiteServesPostsAndFallsBack(t *testing.T) {
+	pk := shortcodePK("DerT8tHim4K").String()
+	media := func(code string) string {
+		return `{"pk":"` + pk + `","code":"` + code + `","user":{"username":"instagram"},"image_versions2":{"candidates":[{"url":"https://scontent.cdninstagram.com/a.jpg"}]},"media_type":1}`
+	}
+	var lite atomic.Value
+	var liteCalls, fullCalls atomic.Int32
+	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		if strings.Contains(r.Header.Get("X-FB-Friendly-Name"), "OwnerToTimeline") {
+			liteCalls.Add(1)
+			return mediaTestResponse(r, 200, nil, []byte(lite.Load().(string))), nil
+		}
+		fullCalls.Add(1)
+		return mediaTestResponse(r, 200, nil, []byte(`{"data":{"xig_polaris_media":{"if_not_gated_logged_out":`+media("full")+`}}}`)), nil
+	})}
+	a := &App{pool: &SessionPool{sessions: []*Session{{name: "us-1", addr: -1, client: client}}}}
+	code := func() string {
+		t.Helper()
+		_, body, err := a.fetchViaProxy(context.Background(), webLoggedOutSpec("DerT8tHim4K"))
+		post, perr := parseInstagramPost(body)
+		if err != nil || perr != nil {
+			t.Fatalf("fetch: %v, parse: %v, body %q", err, perr, body)
+		}
+		return post.Shortcode
+	}
+
+	lite.Store(`{"data":{"xdt_get_owner_to_timeline_media_logged_out":{"edges":[{"node":` + media("lite") + `}]}}}`)
+	if got := code(); got != "lite" || fullCalls.Load() != 0 {
+		t.Fatalf("lite answer: served %q after %d full queries; want the lite media alone", got, fullCalls.Load())
+	}
+	lite.Store(liteEmpty)
+	if got := code(); got != "full" || a.dcGate("post_lite").failures != 0 {
+		t.Fatalf("empty lite answer: served %q, gate %+v; want the full query and no strike", got, a.dcGate("post_lite"))
+	}
+	lite.Store(`{"errors":[{"message":"field_exception"}]}`)
+	for range ipv6Window + 3 {
+		if got := code(); got != "full" {
+			t.Fatalf("drifted lite query: served %q; want the full query", got)
+		}
+	}
+	if liteCalls.Load() != 2+ipv6Window {
+		t.Fatalf("lite calls = %d; want a pause after %d drifted answers", liteCalls.Load(), ipv6Window)
 	}
 }

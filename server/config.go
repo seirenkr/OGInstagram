@@ -17,6 +17,8 @@ const (
 	instagramAppID  = "936619743392459"
 
 	instagramWebLoggedOutDocID = "28891146940585796"
+	instagramLiteOrigin        = "https://i.instagram.com"
+	ownerTimelineDocID         = "29144362075203673"
 	// Elias gamma bitmap for 200,000 loaded resources so GraphQL omits extensions.sr_payload.
 	haveAllResources = "w00MR0"
 

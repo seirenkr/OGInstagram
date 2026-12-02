@@ -83,14 +83,14 @@ func (a *App) fetchProfile(ctx context.Context, username string) (Profile, bool,
 	postsCtx, cancelPosts := context.WithCancel(ctx)
 	defer cancelPosts()
 	rootC := run(func() (Profile, *AppError) {
-		_, body, err := a.fetchViaProxy(ctx, loggedOutQuerySpec("profile", "PolarisLoggedOutDesktopWWWProfileRootContentQuery", profileRootDocID, map[string]any{"username": username}))
+		_, body, err := a.fetchViaProxy(ctx, liteQuerySpec("profile", "PolarisLoggedOutDesktopWWWProfileRootContentQuery", profileRootDocID, map[string]any{"username": username}))
 		if err != nil {
 			return Profile{}, err
 		}
 		return parseProfileRoot(body)
 	})
 	postsC := run(func() (Profile, *AppError) {
-		_, body, err := a.fetchViaProxy(postsCtx, loggedOutQuerySpec("profile_posts", "PolarisLoggedOutDesktopWWWProfilePostsTabContentQuery", profilePostsDocID, map[string]any{"first": profileGalleryMax, "username": username}))
+		_, body, err := a.fetchViaProxy(postsCtx, liteQuerySpec("profile_posts", "PolarisLoggedOutDesktopWWWProfilePostsTabContentQuery", profilePostsDocID, map[string]any{"first": profileGalleryMax, "username": username}))
 		if err != nil {
 			return Profile{}, err
 		}

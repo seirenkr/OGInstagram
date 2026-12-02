@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"cmp"
 	"compress/gzip"
 	"context"
 	"io"
@@ -24,7 +25,7 @@ type igAnswer struct {
 
 type fakeIG struct {
 	t                              *testing.T
-	gql                            string
+	gql, lite                      string
 	gqlDelay                       time.Duration
 	ruling, oembed, og, embed, api igAnswer
 	calls                          sync.Map
@@ -43,6 +44,8 @@ func (f *fakeIG) pool() *SessionPool {
 			source, answer = "ruling", f.ruling
 		case r.URL.Path == "/api/v1/oembed/":
 			source, answer = "oembed", f.oembed
+		case strings.Contains(r.Header.Get("X-FB-Friendly-Name"), "OwnerToTimeline"):
+			source, answer = "lite", igAnswer{status: 200, body: cmp.Or(f.lite, liteEmpty)}
 		case strings.Contains(r.Header.Get("X-FB-Friendly-Name"), "PostRootContent"):
 			time.Sleep(f.gqlDelay)
 			source, answer = "gql", igAnswer{status: 200, body: f.gql}
@@ -69,6 +72,7 @@ func (f *fakeIG) pool() *SessionPool {
 }
 
 const (
+	liteEmpty     = `{"data":{"xdt_get_owner_to_timeline_media_logged_out":{"edges":[]}}}`
 	gqlHidden     = `{"data":{"xig_polaris_media":null}}`
 	gqlFull       = `{"data":{"xig_polaris_media":{"if_not_gated_logged_out":{"code":"ABC123","user":{"username":"instagram"},"image_versions2":{"candidates":[{"url":"https://scontent.cdninstagram.com/image.jpg"}]},"media_type":1}}}}`
 	gateTitle12   = "People under 20 can't see this content"
@@ -599,6 +603,9 @@ func TestProfileUsesRootContentAndPosts(t *testing.T) {
 				var embeds atomic.Int32
 				client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 					if r.URL.Path == "/api/graphql/" {
+						if body, _ := io.ReadAll(r.Body); r.URL.Host != "i.instagram.com" || strings.Contains(string(body), "lsd=") {
+							t.Errorf("profile query to %s with %q; want the lean form on i.", r.URL.Host, body)
+						}
 						if r.Header.Get("X-FB-Friendly-Name") == "PolarisLoggedOutDesktopWWWProfilePostsTabContentQuery" {
 							time.Sleep(tc.postsDelay)
 							return mediaTestResponse(r, 200, nil, []byte(posts)), nil

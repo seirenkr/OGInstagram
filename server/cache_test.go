@@ -109,8 +109,9 @@ func TestCacheModelBoundaryNormalizesCDNHosts(t *testing.T) {
 func graphQLPool(calls *atomic.Int32) *SessionPool {
 	client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
 		calls.Add(1)
-		return mediaTestResponse(r, http.StatusOK, nil, []byte(`{"data":{"xig_polaris_media":{"if_not_gated_logged_out":{"code":"DaD8phTyclR",`+
-			`"user":{"username":"instagram"},"image_versions2":{"candidates":[{"url":"https://scontent.cdninstagram.com/big.jpg?oe=1"}]},"media_type":1}}}}`)), nil
+		return mediaTestResponse(r, http.StatusOK, nil, []byte(`{"data":{"xdt_get_owner_to_timeline_media_logged_out":{"edges":[{"node":{"pk":"`+
+			shortcodePK("DaD8phTyclR").String()+`","code":"DaD8phTyclR","user":{"username":"instagram"},`+
+			`"image_versions2":{"candidates":[{"url":"https://scontent.cdninstagram.com/big.jpg?oe=1"}]},"media_type":1}}]}}}`)), nil
 	})}
 	return &SessionPool{sessions: []*Session{{name: "us-1", client: client}}}
 }

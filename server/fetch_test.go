@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"github.com/tidwall/gjson"
 	"io"
 	"net/http"
 	"net/url"
@@ -97,6 +98,11 @@ func TestWebLoggedOutSpec(t *testing.T) {
 	}
 	if v := vals.Get("variables"); v != `{"media_id":"3928396500541181492"}` {
 		t.Errorf("variables should hold the media pk, got %q", v)
+	}
+	lite, err := url.ParseQuery(spec.dcLite.body)
+	if err != nil || spec.dcLite.url != "https://i.instagram.com/api/graphql/" || len(lite) != 2 || lite.Get("doc_id") != ownerTimelineDocID ||
+		gjson.Get(lite.Get("variables"), "additional_media_to_fetch.0").String() != "3928396500541181492" || gjson.Get(lite.Get("variables"), "owner_id").String() != "0" {
+		t.Errorf("lite spec = %s %v (%v); want only doc_id and variables naming the pk on i.", spec.dcLite.url, lite, err)
 	}
 }
 
@@ -439,4 +445,22 @@ func TestPeakRTTAvoidsThenRetriesSlowSession(t *testing.T) {
 			t.Fatalf("steady 300ms sample drifted to %v", time.Duration(fast.rttNs))
 		}
 	})
+}
+
+func TestOwnerTimelineBody(t *testing.T) {
+	const pk = "3928396500541181492"
+	node := `{"pk":"` + pk + `","code":"DaEd82_pQ40","user":{"username":"instagram","full_name":"Instagram","is_verified":true},"image_versions2":{"candidates":[{"url":"https://scontent.cdninstagram.com/a.jpg"}]},"media_type":1}`
+	wrap := func(edges string) string {
+		return `{"data":{"xdt_get_owner_to_timeline_media_logged_out":{"edges":[` + edges + `]}}}`
+	}
+	body, answered := ownerTimelineBody(wrap(`{"node":{"pk":"1"}},{"node":`+node+`}`), pk)
+	post, err := parseInstagramPost(body)
+	if !answered || err != nil || post.Shortcode != "DaEd82_pQ40" || post.FullName != "Instagram" || !post.IsVerified || mutedMusic(body) || graphQLHidden(body) {
+		t.Fatalf("asked media: body=%q answered=%v post=%+v err=%v", body, answered, post, err)
+	}
+	for in, want := range map[string]bool{wrap(""): true, wrap(`{"node":{"pk":"1"}}`): true, `{"data":{}}`: false, `{"errors":[{"message":"field_exception"}]}`: false} {
+		if body, answered := ownerTimelineBody(in, pk); body != "" || answered != want {
+			t.Errorf("%s: body=%q answered=%v, want none and %v", in, body, answered, want)
+		}
+	}
 }
