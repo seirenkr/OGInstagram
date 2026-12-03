@@ -454,3 +454,40 @@ func TestDCLiteServesPostsAndFallsBack(t *testing.T) {
 		t.Fatalf("lite calls = %d; want a pause after %d drifted answers", liteCalls.Load(), ipv6Window)
 	}
 }
+
+func TestUnavailableLiveStoryAsksWhetherOwnerIsPrivate(t *testing.T) {
+	previous := externalHelperStoryImpl
+	t.Cleanup(func() { externalHelperStoryImpl = previous })
+	externalHelperStoryImpl = func(*App, context.Context, string, string) (Story, *AppError) {
+		return Story{}, igErr(http.StatusNotFound, errorCodeMediaNotFound, "story not available")
+	}
+	liveID := strconv.FormatInt((time.Now().Add(-time.Hour).UnixMilli()-igEpochMs)<<23, 10)
+	for _, tc := range []struct {
+		name, id, owner, code string
+		lookups               int32
+	}{
+		{"private owner", liveID, `{"data":{"xig_user_by_username":{"username":"someone","is_private":true}}}`, errorCodeRestricted, 1},
+		{"public owner", liveID, `{"data":{"xig_user_by_username":{"username":"someone","is_private":false}}}`, errorCodeMediaNotFound, 1},
+		{"owner lookup failed", liveID, `{}`, errorCodeMediaNotFound, 1},
+		{"expired", "4011387627600768522", `{"data":{"xig_user_by_username":{"username":"someone","is_private":true}}}`, errorCodeMediaNotFound, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lookups := new(atomic.Int32)
+			client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				body, _ := io.ReadAll(r.Body)
+				if strings.Contains(string(body), profileRootDocID) {
+					lookups.Add(1)
+					return mediaTestResponse(r, 200, nil, []byte(tc.owner)), nil
+				}
+				return mediaTestResponse(r, 200, nil, []byte(`{"data":{"xig_polaris_media":null}}`)), nil
+			})}
+			a := newApp(Config{}, &SessionPool{sessions: []*Session{{name: "us-1", client: client}}}, offloadSigner{})
+			if _, err := a.getStory(context.Background(), "someone", tc.id, nil); err == nil || err.Code != tc.code || lookups.Load() != tc.lookups {
+				t.Fatalf("err = %v, owner lookups = %d; want %s after %d", err, lookups.Load(), tc.code, tc.lookups)
+			}
+		})
+	}
+	if _, desc := errorCard("story", errorCodeRestricted); !strings.Contains(desc, "private account") {
+		t.Fatalf("private story card says %q", desc)
+	}
+}

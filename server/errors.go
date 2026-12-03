@@ -91,6 +91,9 @@ func errorCard(kind, errorCode string) (title, desc string) {
 	case "profile":
 		return "Account unavailable", "This account isn't available - it may not exist, be deactivated, or the username is incorrect."
 	case "story":
+		if errorCode == errorCodeRestricted {
+			return "Story unavailable", "This story is from a private account."
+		}
 		return "Story unavailable", "This story isn't available - stories expire after 24 hours, and it may also be from a private account or the link may be incorrect."
 	case "link":
 		return "Link unavailable", "This link isn't available - it may be deleted, unsupported, or incorrect."

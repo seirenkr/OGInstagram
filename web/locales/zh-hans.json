@@ -27,6 +27,7 @@
     "successful": "成功",
     "failed": "失败",
     "restricted": "受限",
+    "gone": "不存在",
     "noDataYet": "暂无数据。",
     "statsUnavailable": "统计数据不可用。",
     "skipToContent": "跳至内容",

@@ -59,8 +59,25 @@ func (a *App) getStory(ctx context.Context, username, id string, meta *fetchMeta
 			sources[0].after = 0
 		}
 		story, err := stagedFetch(fetchCtx, sources...)
+		if live && err != nil && err.Code == errorCodeMediaNotFound {
+			err = a.storyOwnerGate(fetchCtx, username, err)
+		}
 		return story, cacheTTLFromURLs(story.ProfilePic, story.Media.URL, story.Media.Thumbnail), true, err
 	})
+}
+
+func (a *App) storyOwnerGate(ctx context.Context, username string, gone *AppError) *AppError {
+	_, body, err := a.fetchViaProxy(ctx, liteQuerySpec("story_owner", "PolarisLoggedOutDesktopWWWProfileRootContentQuery", profileRootDocID, map[string]any{"username": username}))
+	if err != nil {
+		return gone
+	}
+	owner, perr := parseProfileRoot(body)
+	if perr != nil || !owner.IsPrivate {
+		return gone
+	}
+	private := igErr(http.StatusForbidden, errorCodeRestricted, "story from a private account")
+	private.Final = true
+	return private
 }
 
 func parseGraphQLStory(username, id, body string) (Story, *AppError) {

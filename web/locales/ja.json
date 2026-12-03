@@ -27,6 +27,7 @@
     "successful": "成功",
     "failed": "失敗",
     "restricted": "制限あり",
+    "gone": "該当なし",
     "noDataYet": "まだデータがありません。",
     "statsUnavailable": "統計を利用できません。",
     "skipToContent": "コンテンツへ移動",

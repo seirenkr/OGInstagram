@@ -27,6 +27,7 @@
     "successful": "Successful",
     "failed": "Failed",
     "restricted": "Restricted",
+    "gone": "Not found",
     "noDataYet": "No data yet.",
     "statsUnavailable": "Stats unavailable.",
     "skipToContent": "Skip to content",

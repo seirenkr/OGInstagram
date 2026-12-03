@@ -25,6 +25,7 @@ export type Status = {
   resolved?: number[];
   restricted?: number[];
   failed?: number[];
+  gone?: number[];
   p50?: number[];
   p90?: number[];
   p99?: number[];
@@ -104,6 +105,7 @@ export default function StatusCharts({ status, dark, lang, requests, responseTim
   const requestSeries = useMemo(() => [
     { name: copy.successful, color: ChartPalette.semantic("Success", dark), values: status?.resolved ?? EMPTY_VALUES },
     { name: copy.restricted, color: ChartPalette.semantic("Warning", dark), values: status?.restricted ?? EMPTY_VALUES },
+    { name: copy.gone, color: ChartPalette.semantic("Disabled", dark), values: status?.gone ?? EMPTY_VALUES },
     { name: copy.failed, color: ChartPalette.semantic("Attention", dark), values: status?.failed ?? EMPTY_VALUES },
   ], [status, dark, copy]);
   const percentileSeries = useMemo(() => (["p50", "p90", "p99"] as const).map((key, index) => ({
@@ -113,7 +115,7 @@ export default function StatusCharts({ status, dark, lang, requests, responseTim
 
   return <Grid variant="2up" gap="base">
     <SeriesCard {...card} title={requests} series={requestSeries} legendValue={(values) => format(sum(values))}
-      ariaDescription={`${copy.successful}, ${copy.restricted}, ${copy.failed}`} />
+      ariaDescription={`${copy.successful}, ${copy.restricted}, ${copy.gone}, ${copy.failed}`} />
     <SeriesCard {...card} title={responseTime} series={percentileSeries} legendValue={(values) => format(latest(values))}
       ariaDescription={`${responseTime}: ${percentileSeries.map(({ name }) => name).join(", ")}`} />
   </Grid>;

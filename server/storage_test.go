@@ -246,10 +246,10 @@ func TestLocalMetricsOriginSeriesAndRetention(t *testing.T) {
 		}
 		near := func(got, want float64) bool { return math.Abs(got/want-1) < .1 }
 		all := report["all"]
-		if len(all.T) != 1 || all.Resolved[0] != 2 || all.Restricted[0] != 2 || all.Failed[0] != 1 || !near(all.P50[0], 30) || !near(all.P90[0], 50) || !near(all.P99[0], 50) {
+		if len(all.T) != 1 || all.Resolved[0] != 2 || all.Restricted[0] != 1 || all.Gone[0] != 1 || all.Failed[0] != 1 || !near(all.P50[0], 30) || !near(all.P90[0], 50) || !near(all.P99[0], 50) {
 			t.Fatalf("origin series=%+v", all)
 		}
-		if report["posts"].Resolved[0] != 1 || report["posts"].Restricted[0] != 2 || report["stories"].Failed[0] != 1 || report["profile"].Resolved[0] != 1 {
+		if report["posts"].Resolved[0] != 1 || report["posts"].Restricted[0] != 1 || report["posts"].Gone[0] != 1 || report["stories"].Failed[0] != 1 || report["profile"].Resolved[0] != 1 {
 			t.Fatal("category aggregation incorrect")
 		}
 		var expired int

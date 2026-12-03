@@ -46,7 +46,7 @@ type metricKey struct {
 }
 
 type metricBucket struct {
-	outcomes [3]int64
+	outcomes [4]int64
 	latency  [metricLatencyBins]int64
 }
 
@@ -178,13 +178,14 @@ type StatusSeries struct {
 	Resolved   []int64   `json:"resolved"`
 	Restricted []int64   `json:"restricted"`
 	Failed     []int64   `json:"failed"`
+	Gone       []int64   `json:"gone"`
 }
 type StatusReport map[string]*StatusSeries
 
 func emptyStatusReport() StatusReport {
 	r := StatusReport{}
 	for _, category := range []string{"all", "posts", "stories", "profile"} {
-		r[category] = &StatusSeries{T: []int64{}, P50: []float64{}, P90: []float64{}, P99: []float64{}, Resolved: []int64{}, Restricted: []int64{}, Failed: []int64{}}
+		r[category] = &StatusSeries{T: []int64{}, P50: []float64{}, P90: []float64{}, P99: []float64{}, Resolved: []int64{}, Restricted: []int64{}, Failed: []int64{}, Gone: []int64{}}
 	}
 	return r
 }
@@ -193,8 +194,11 @@ func (s *localStore) RecordMetric(ctx context.Context, category string, duration
 	outcome := 0
 	if status >= 400 {
 		outcome = 2
-		if !isTransient(errorType) {
+		switch errorType {
+		case errorCodeRestricted, errorCodeGeoBlocked:
 			outcome = 1
+		case errorCodeNotFound, errorCodeMediaNotFound:
+			outcome = 3
 		}
 	}
 	// Bin i holds latencies in (2^((i-1)/4), 2^(i/4)] ms.
@@ -307,6 +311,7 @@ func (s *localStore) Status(ctx context.Context) (StatusReport, error) {
 		series.Resolved = append(series.Resolved, bucket.outcomes[0])
 		series.Restricted = append(series.Restricted, bucket.outcomes[1])
 		series.Failed = append(series.Failed, bucket.outcomes[2])
+		series.Gone = append(series.Gone, bucket.outcomes[3])
 	}
 	return report, nil
 }
