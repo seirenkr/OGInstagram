@@ -807,6 +807,11 @@ func oembedNotFound(o oembedOutcome) bool {
 		(strings.TrimSpace(o.body) == "No Media Match" || gjson.Valid(o.body))
 }
 
+func embedRuledOut(o oembedOutcome) bool {
+	return oembedNotFound(o) || o.status == http.StatusForbidden ||
+		o.ok && gjson.Get(o.body, "message").String() == "geoblock_required"
+}
+
 func gatingError(gatingType int, title, desc string, base AppError) *AppError {
 	base.Code, base.Status = errorCodeRestricted, http.StatusForbidden
 	if gatingType == 2 {

@@ -401,6 +401,13 @@ func TestWithheldStoryIsFinalUntilThePathLooksClosed(t *testing.T) {
 	if _, err := a.getStory(context.Background(), "someone", "4011387627600768522", nil); err == nil || err.Code != errorCodeMediaNotFound || helpers.Load() != 0 {
 		t.Fatalf("err = %v, helper calls = %d; want a final miss without the helper", err, helpers.Load())
 	}
+	down := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+		return mediaTestResponse(r, 500, nil, nil), nil
+	})}
+	a = newApp(Config{}, &SessionPool{sessions: []*Session{{name: "us-1", client: down}}}, offloadSigner{})
+	if _, err := a.getStory(context.Background(), "someone", "4011387627600768522", nil); err == nil || helpers.Load() != 0 {
+		t.Fatalf("expired story with GraphQL down: err = %v, helper calls = %d; want no helper", err, helpers.Load())
+	}
 }
 
 func TestDCLiteServesPostsAndFallsBack(t *testing.T) {

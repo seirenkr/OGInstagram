@@ -87,6 +87,7 @@ const (
 
 var (
 	rulingGone = igAnswer{status: http.StatusNotFound, body: notFoundBody, contentType: "application/json"}
+	ogNone     = igAnswer{status: 200, body: "<html>no tags</html>"}
 	oembedGone = igAnswer{status: http.StatusNotFound, body: "No Media Match", contentType: "text/html; charset=utf-8"}
 )
 
@@ -105,9 +106,7 @@ func helperPost(key string) Post {
 	return Post{Shortcode: key, Username: "instagram", Attachments: []Attachment{{Kind: "image", URL: helperPostURL}}}
 }
 
-// On a withheld post only the helper and oEmbed start at once; an account age gate
-// needs no follow-up.
-func TestFieldExceptionStartsHelperAndOembedAtOnce(t *testing.T) {
+func TestAccountAgeGateGoesToHelper(t *testing.T) {
 	helpers := setHelper(t, func(_ context.Context, key string) (Post, *AppError) {
 		time.Sleep(300 * time.Millisecond)
 		return helperPost(key), nil
@@ -118,7 +117,7 @@ func TestFieldExceptionStartsHelperAndOembedAtOnce(t *testing.T) {
 		started := time.Now()
 		post, err := a.getPost(context.Background(), "ABC123", nil)
 		if err != nil || post.Username != "instagram" || time.Since(started) != 300*time.Millisecond {
-			t.Fatalf("getPost = %+v, %v after %s; want the helper's post without the 2 s hedge", post, err, time.Since(started))
+			t.Fatalf("getPost = %+v, %v after %s; want the helper's post", post, err, time.Since(started))
 		}
 		if helpers.Load() != 1 || f.count("ruling") != 0 || f.count("oembed") != 1 || f.count("embed") != 0 || f.count("og") != 0 {
 			t.Fatalf("helper=%d ruling=%d oEmbed=%d embed=%d", helpers.Load(), f.count("ruling"), f.count("oembed"), f.count("embed"))
@@ -126,27 +125,18 @@ func TestFieldExceptionStartsHelperAndOembedAtOnce(t *testing.T) {
 	})
 }
 
-func TestGoneNeedsRulingAndOembedToAgree(t *testing.T) {
-	t.Run("both gone", func(t *testing.T) {
-		helpers := setHelper(t, func(ctx context.Context, key string) (Post, *AppError) {
-			select {
-			case <-time.After(1500 * time.Millisecond):
-				return helperPost(key), nil
-			case <-ctx.Done():
-				return Post{}, contextAppError(ctx)
-			}
-		})
+func TestGoneNeedsRulingOembedAndPageToAgree(t *testing.T) {
+	t.Run("all gone", func(t *testing.T) {
+		helpers := setHelper(t, func(_ context.Context, key string) (Post, *AppError) { return helperPost(key), nil })
 		synctest.Test(t, func(t *testing.T) {
-			f := &fakeIG{t: t, gql: gqlHidden, ruling: rulingGone, oembed: oembedGone}
+			f := &fakeIG{t: t, gql: gqlHidden, ruling: rulingGone, oembed: oembedGone, og: ogNone}
 			a := newApp(Config{}, f.pool(), offloadSigner{})
 			started := time.Now()
 			if _, err := a.getPost(context.Background(), "ABC123", nil); err == nil || err.Code != errorCodeMediaNotFound || time.Since(started) != 0 {
 				t.Fatalf("getPost err = %v after %s; want media_not_found at once", err, time.Since(started))
 			}
-			time.Sleep(2 * time.Second)
-			synctest.Wait()
-			if entry, ok := a.posts.localGet("ABC123"); helpers.Load() != 1 || !ok || entry.err == nil {
-				t.Fatal("the helper, cancelled for a gone post, replaced the verdict")
+			if helpers.Load() != 0 {
+				t.Fatal("a gone post went to the helper")
 			}
 		})
 	})
@@ -169,13 +159,61 @@ func TestGoneNeedsRulingAndOembedToAgree(t *testing.T) {
 					t.Cleanup(func() { externalHelperPostImpl = prev })
 				}
 				synctest.Test(t, func(t *testing.T) {
-					f := &fakeIG{t: t, gql: gqlHidden, ruling: rulingGone, oembed: oembedGone}
+					f := &fakeIG{t: t, gql: gqlHidden, ruling: rulingGone, oembed: oembedGone, og: ogNone}
 					a := newApp(Config{}, f.pool(), offloadSigner{})
 					if _, err := a.getPost(context.Background(), "ABC123", nil); err == nil || err.Code != errorCodeMediaNotFound || err.Status != http.StatusNotFound {
 						t.Fatalf("getPost err = %#v; want 404 media_not_found", err)
 					}
 					if f.count("ruling") != 1 || f.count("oembed") != 1 {
 						t.Fatalf("ruling=%d oEmbed=%d; want 1 each", f.count("ruling"), f.count("oembed"))
+					}
+				})
+			})
+		}
+	})
+	t.Run("the page did not answer", func(t *testing.T) {
+		helpers := setHelper(t, func(_ context.Context, key string) (Post, *AppError) { return helperPost(key), nil })
+		synctest.Test(t, func(t *testing.T) {
+			f := &fakeIG{t: t, gql: gqlHidden, ruling: rulingGone, oembed: oembedGone, og: igAnswer{status: http.StatusBadGateway}}
+			a := newApp(Config{}, f.pool(), offloadSigner{})
+			if _, err := a.getPost(context.Background(), "ABC123", nil); err == nil || !isTransient(err.Code) || helpers.Load() != 0 {
+				t.Fatalf("getPost err = %v, helpers=%d; two of three signals settle nothing and ask no helper", err, helpers.Load())
+			}
+		})
+	})
+	t.Run("ruling and oEmbed gone, the page still shows it", func(t *testing.T) {
+		helpers := setHelper(t, func(_ context.Context, key string) (Post, *AppError) { return helperPost(key), nil })
+		synctest.Test(t, func(t *testing.T) {
+			f := &fakeIG{t: t, gql: gqlHidden, ruling: rulingGone, oembed: oembedGone, og: igAnswer{status: 200, body: ogTestPage("ABC123")}}
+			a := newApp(Config{}, f.pool(), offloadSigner{})
+			post, err := a.getPost(context.Background(), "ABC123", nil)
+			if err != nil || !post.Partial || post.Username != "metaglasses" || helpers.Load() != 0 {
+				t.Fatalf("getPost = %+v, %v, helpers=%d; want the Open Graph card and no helper", post, err, helpers.Load())
+			}
+		})
+	})
+	t.Run("oEmbed gone, ruling knows the post", func(t *testing.T) {
+		for _, tc := range []struct {
+			name   string
+			helper func(context.Context, string) (Post, *AppError)
+			code   string
+		}{
+			{"helper has it", func(_ context.Context, key string) (Post, *AppError) { return helperPost(key), nil }, ""},
+			{"helper finds no post", func(context.Context, string) (Post, *AppError) {
+				return Post{}, igErr(http.StatusNotFound, errorCodeUpstream, helperNoPost)
+			}, errorCodeMediaNotFound},
+			{"helper paused", func(context.Context, string) (Post, *AppError) {
+				return Post{}, ephemeralErr(http.StatusBadGateway, errorCodeCaptchaRequired, "external helper paused: captcha")
+			}, errorCodeGraphQL},
+		} {
+			t.Run(tc.name, func(t *testing.T) {
+				helpers := setHelper(t, tc.helper)
+				synctest.Test(t, func(t *testing.T) {
+					f := &fakeIG{t: t, gql: gqlHidden, ruling: igAnswer{status: 200, body: rulingOK}, oembed: oembedGone, og: ogNone}
+					a := newApp(Config{}, f.pool(), offloadSigner{})
+					post, err := a.getPost(context.Background(), "ABC123", nil)
+					if helpers.Load() != 1 || (tc.code == "") != (err == nil) || err != nil && err.Code != tc.code || err == nil && post.Partial {
+						t.Fatalf("getPost = %+v, %v, helpers=%d; want code %q after one helper call", post, err, helpers.Load(), tc.code)
 					}
 				})
 			})
@@ -294,52 +332,71 @@ func TestGateVerdictTTLDependsOnHelper(t *testing.T) {
 }
 
 func TestPostLevelGateGetsOGCard(t *testing.T) {
+	helpers := setHelper(t, func(_ context.Context, key string) (Post, *AppError) { return helperPost(key), nil })
+	synctest.Test(t, func(t *testing.T) {
+		f := &fakeIG{t: t, gql: gqlHidden, ruling: igAnswer{status: 200, body: rulingOK}, oembed: igAnswer{status: 400, body: oembedGate3}, og: igAnswer{status: 200, body: ogTestPage("ABC123")}}
+		store := newTestStore(t)
+		a := newApp(Config{Store: store}, f.pool(), offloadSigner{})
+		for n := range 2 {
+			post, err := a.getPost(context.Background(), "ABC123", nil)
+			if err != nil || !post.Partial || post.Username != "metaglasses" || post.Caption != "Nova. Sage." {
+				t.Fatalf("getPost #%d = %+v, %v; want the partial post", n, post, err)
+			}
+		}
+		if f.count("og") != 1 || helpers.Load() != 0 {
+			t.Fatalf("og pages=%d helpers=%d; want one page and no helper", f.count("og"), helpers.Load())
+		}
+		if entry, ok := a.posts.localGet("ABC123"); !ok || time.Until(entry.expiresAt) != permanentErrorCacheSeconds*time.Second {
+			t.Fatalf("partial post cached=%v, want TTL %ds", ok, permanentErrorCacheSeconds)
+		}
+		synctest.Wait()
+		var writes int
+		if err := store.state.QueryRow("SELECT COUNT(*) FROM models").Scan(&writes); err != nil || writes != 0 {
+			t.Fatalf("persistent writes=%d, %v; partial posts stay out of SQLite", writes, err)
+		}
+	})
+}
+
+func TestPostLevelGateWithoutTagsGoesToHelper(t *testing.T) {
+	helpers := setHelper(t, func(_ context.Context, key string) (Post, *AppError) { return helperPost(key), nil })
+	synctest.Test(t, func(t *testing.T) {
+		f := &fakeIG{t: t, gql: gqlHidden, oembed: igAnswer{status: 400, body: oembedGate3}, og: ogNone}
+		a := newApp(Config{}, f.pool(), offloadSigner{})
+		post, err := a.getPost(context.Background(), "ABC123", nil)
+		if err != nil || post.Partial || helpers.Load() != 1 || f.count("og") != 1 {
+			t.Fatalf("getPost = %+v, %v, helpers=%d og=%d; want the helper's post after the empty page", post, err, helpers.Load(), f.count("og"))
+		}
+	})
+}
+
+func TestEmbedHedgeAsksOembedFirst(t *testing.T) {
 	for _, tc := range []struct {
-		name  string
-		delay time.Duration
-		err   *AppError
-		ttl   time.Duration
+		name   string
+		oembed igAnswer
+		embeds int32
 	}{
-		{"helper found no post", 3 * time.Second, igErr(http.StatusNotFound, errorCodeUpstream, helperNoPost), permanentErrorCacheSeconds * time.Second},
-		{"helper rate limited", 0, igErr(http.StatusTooManyRequests, errorCodeRateLimited, "rate limited"), transientErrorCacheSeconds * time.Second},
-		{"helper outlives the flight", cacheSharedWorkTimeout + 2*time.Second, igErr(http.StatusNotFound, errorCodeUpstream, helperNoPost), transientErrorCacheSeconds * time.Second},
+		{"public", igAnswer{status: 200, body: oembedPublic}, 1},
+		{"account age gate", igAnswer{status: 400, body: oembedGate12}, 0},
+		{"gone", oembedGone, 0},
+		{"embedding turned off", igAnswer{status: http.StatusForbidden, body: "{}"}, 0},
+		{"no verdict", igAnswer{status: 200, body: `{"status":"fail"}`}, 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			helpers := setHelper(t, func(context.Context, string) (Post, *AppError) {
-				time.Sleep(tc.delay)
-				return Post{}, tc.err
-			})
+			setHelper(t, func(_ context.Context, key string) (Post, *AppError) { return helperPost(key), nil })
 			synctest.Test(t, func(t *testing.T) {
-				f := &fakeIG{t: t, gql: gqlHidden, ruling: igAnswer{status: 200, body: rulingOK}, oembed: igAnswer{status: 400, body: oembedGate3}, og: igAnswer{status: 200, body: ogTestPage("ABC123")}}
-				store := newTestStore(t)
-				a := newApp(Config{Store: store}, f.pool(), offloadSigner{})
-				for n := range 2 {
-					post, err := a.getPost(context.Background(), "ABC123", nil)
-					if err != nil || !post.Partial || post.Username != "metaglasses" || post.Caption != "Nova. Sage." {
-						t.Fatalf("getPost #%d = %+v, %v; want the partial post", n, post, err)
-					}
+				f := &fakeIG{t: t, gql: gqlFull, gqlDelay: postHedgeDelay + 200*time.Millisecond, oembed: tc.oembed, embed: igAnswer{status: 200, body: "<html>not an embed</html>"}}
+				a := newApp(Config{}, f.pool(), offloadSigner{})
+				post, err := a.getPost(context.Background(), "ABC123", nil)
+				if err != nil || post.Partial || f.count("embed") != tc.embeds || f.count("oembed") != 1 {
+					t.Fatalf("getPost = %+v, %v, embed=%d oEmbed=%d; want GraphQL's post and %d embed fetches", post, err, f.count("embed"), f.count("oembed"), tc.embeds)
 				}
-				if f.count("og") != 1 || helpers.Load() != 1 {
-					t.Fatalf("og pages=%d helpers=%d; want one flight", f.count("og"), helpers.Load())
-				}
-				if entry, ok := a.posts.localGet("ABC123"); !ok || time.Until(entry.expiresAt) != tc.ttl {
-					t.Fatalf("partial post cached=%v, want TTL %s", ok, tc.ttl)
-				}
-				synctest.Wait()
-				var writes int
-				if err := store.state.QueryRow("SELECT COUNT(*) FROM models").Scan(&writes); err != nil || writes != 0 {
-					t.Fatalf("persistent writes=%d, %v; partial posts stay out of SQLite", writes, err)
-				}
-				time.Sleep(max(tc.ttl, tc.delay))
 			})
 		})
 	}
 }
 
-func TestPublicOembedCardWhenHelperFails(t *testing.T) {
-	setHelper(t, func(context.Context, string) (Post, *AppError) {
-		return Post{}, igErr(http.StatusNotFound, errorCodeUpstream, helperNoPost)
-	})
+func TestPublicOembedCardSkipsHelper(t *testing.T) {
+	helpers := setHelper(t, func(_ context.Context, key string) (Post, *AppError) { return helperPost(key), nil })
 	synctest.Test(t, func(t *testing.T) {
 		f := &fakeIG{t: t, gql: gqlHidden, ruling: igAnswer{status: 200, body: rulingOK}, oembed: igAnswer{status: 200, body: oembedPublic}}
 		a := newApp(Config{}, f.pool(), offloadSigner{})
@@ -347,87 +404,33 @@ func TestPublicOembedCardWhenHelperFails(t *testing.T) {
 		if err != nil || post.Username != "instagram" || len(post.Attachments) != 1 || post.Attachments[0].URL != "https://scontent.cdninstagram.com/image.jpg" {
 			t.Fatalf("getPost = %+v, %v; want oEmbed's thumbnail card", post, err)
 		}
+		if helpers.Load() != 0 {
+			t.Fatal("a post oEmbed can show went to the helper")
+		}
 	})
 }
 
-func TestRenderDeadlineServesPartialOrGate(t *testing.T) {
+func TestRenderDeadlineServesGateThenHelperPost(t *testing.T) {
 	const helperDelay = 6 * time.Second
-	for _, tc := range []struct {
-		name, oembed, og string
-		partial          bool
-	}{
-		{"post-level gate", oembedGate3, ogTestPage("ABC123"), true},
-		{"account age gate", oembedGate12, "", false},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			setHelper(t, func(_ context.Context, key string) (Post, *AppError) {
-				time.Sleep(helperDelay)
-				return Post{Shortcode: key, Username: "metaglasses", Caption: "full",
-					Attachments: []Attachment{{Kind: "video", URL: "https://scontent.cdninstagram.com/v.mp4", Thumbnail: "https://scontent.cdninstagram.com/t.jpg"}}}, nil
-			})
-			synctest.Test(t, func(t *testing.T) {
-				f := &fakeIG{t: t, gql: gqlHidden, ruling: igAnswer{status: 200, body: rulingOK}, oembed: igAnswer{status: 400, body: tc.oembed}}
-				if tc.og != "" {
-					f.og = igAnswer{status: 200, body: tc.og}
-				}
-				a := newApp(Config{}, f.pool(), mustOffloadSigner(testOffloadSigningKeys))
-				cover := normalizeCDNHost(ogTestCover)
-				requests := []*http.Request{publicRequest("GET", "/p/ABC123/"), publicRequest("GET", "/offload/ABC123/1"), publicRequest("GET", "/p/ABC123")}
-				requests[2].Host = "d.oginstagram.com"
-				results := make([]resp, len(requests))
-				var wg sync.WaitGroup
-				for i, r := range requests {
-					wg.Go(func() {
-						ctx, cancel := context.WithTimeout(context.Background(), requestTimeout)
-						defer cancel()
-						results[i] = serveApp(t, a, r.WithContext(ctx))
-					})
-				}
-				wg.Wait()
-				card, offload, direct := results[0], results[1], results[2]
-				if !tc.partial {
-					if !strings.Contains(string(card.body), "People under 20") {
-						t.Errorf("the deadline should show the gate notice: %d %s", card.originStatus, card.body)
-					}
-				} else {
-					if card.status != 200 || card.originStatus != http.StatusNonAuthoritativeInfo || !strings.Contains(string(card.body), "Nova. Sage.") {
-						t.Errorf("card at the deadline = %d/%d %.300s", card.status, card.originStatus, card.body)
-					}
-					for _, res := range []resp{offload, direct} {
-						if res.status != 302 || res.headers["Location"] != cover || res.originStatus != http.StatusNonAuthoritativeInfo {
-							t.Errorf("media at the deadline = %d/%d %v, want the cover", res.status, res.originStatus, res.headers)
-						}
-					}
-				}
-				time.Sleep(helperDelay)
-				synctest.Wait()
-				if res := serveApp(t, a, publicRequest("GET", "/p/ABC123/")); res.originStatus != 0 || !strings.Contains(string(res.body), "og:video") {
-					t.Fatalf("the helper's full post did not replace the deadline answer: %d", res.originStatus)
-				}
-			})
-		})
-	}
-}
-
-func TestHelperCancelledWhenGraphQLWins(t *testing.T) {
-	const graphQLDelay = externalHelperHedgeDelay + 100*time.Millisecond
-	helperCancelled := make(chan struct{})
-	setHelper(t, func(ctx context.Context, _ string) (Post, *AppError) {
-		<-ctx.Done()
-		close(helperCancelled)
-		return Post{}, contextAppError(ctx)
+	setHelper(t, func(_ context.Context, key string) (Post, *AppError) {
+		time.Sleep(helperDelay)
+		return Post{Shortcode: key, Username: "metaglasses", Caption: "full",
+			Attachments: []Attachment{{Kind: "video", URL: "https://scontent.cdninstagram.com/v.mp4", Thumbnail: "https://scontent.cdninstagram.com/t.jpg"}}}, nil
 	})
 	synctest.Test(t, func(t *testing.T) {
-		f := &fakeIG{t: t, gql: gqlFull, gqlDelay: graphQLDelay, embed: igAnswer{status: http.StatusInternalServerError}}
-		a := newApp(Config{}, f.pool(), offloadSigner{})
-		if _, err := a.getPost(context.Background(), "ABC123", nil); err != nil {
-			t.Fatal(err)
+		f := &fakeIG{t: t, gql: gqlHidden, oembed: igAnswer{status: 400, body: oembedGate12}}
+		a := newApp(Config{}, f.pool(), mustOffloadSigner(testOffloadSigningKeys))
+		ctx, cancel := context.WithTimeout(context.Background(), requestTimeout)
+		defer cancel()
+		started := time.Now()
+		card := serveApp(t, a, publicRequest("GET", "/p/ABC123/").WithContext(ctx))
+		if time.Since(started) != requestTimeout || !strings.Contains(string(card.body), "People under 20") {
+			t.Errorf("the deadline should show the gate notice: %d after %s %s", card.originStatus, time.Since(started), card.body)
 		}
+		time.Sleep(helperDelay)
 		synctest.Wait()
-		select {
-		case <-helperCancelled:
-		default:
-			t.Fatal("losing helper kept consuming resources after a full result")
+		if res := serveApp(t, a, publicRequest("GET", "/p/ABC123/")); res.originStatus != 0 || !strings.Contains(string(res.body), "og:video") {
+			t.Fatalf("the helper's full post did not replace the deadline answer: %d", res.originStatus)
 		}
 	})
 }
@@ -449,12 +452,12 @@ func TestFailedSourcesFallBackThenCache(t *testing.T) {
 		if entry, ok := a.posts.localGet("ABC123"); !ok || time.Until(entry.expiresAt) != transientErrorCacheSeconds*time.Second {
 			t.Fatal("transient failure should have the short error TTL")
 		}
-		if f.count("gql") != 1 || f.count("embed") != 1 || helpers.Load() != 1 || f.count("oembed") != 1 {
-			t.Fatalf("GraphQL=%d embed=%d helper=%d oEmbed=%d; want one of each", f.count("gql"), f.count("embed"), helpers.Load(), f.count("oembed"))
+		if f.count("gql") != 1 || f.count("embed") != 1 || helpers.Load() != 0 || f.count("oembed") != 1 {
+			t.Fatalf("GraphQL=%d embed=%d helper=%d oEmbed=%d; want one of each and no helper", f.count("gql"), f.count("embed"), helpers.Load(), f.count("oembed"))
 		}
 		time.Sleep(transientErrorCacheSeconds * time.Second)
 		_, _ = a.getPost(context.Background(), "ABC123", nil)
-		if f.count("gql") != 2 || helpers.Load() != 2 {
+		if f.count("gql") != 2 || helpers.Load() != 0 {
 			t.Fatalf("transient failure did not retry after the short TTL: GraphQL=%d helper=%d embed=%d oEmbed=%d", f.count("gql"), helpers.Load(), f.count("embed"), f.count("oembed"))
 		}
 	})

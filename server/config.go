@@ -53,17 +53,16 @@ const (
 	ipv6PauseMax           = time.Hour
 	proxyHungAfter         = 3 * time.Second
 
-	postHedgeDelay           = 800 * time.Millisecond
-	externalHelperHedgeDelay = 2 * time.Second
-	storyHelperHedgeDelay    = 2 * time.Second
-	profilePostsWait         = 1500 * time.Millisecond
-	helperDetachedTimeout    = 25 * time.Second
-	ogPageTimeout            = 2500 * time.Millisecond
-	ogPageBytes              = 32 << 10
-	partialPostTTL           = 10 * time.Minute
-	helperBackgroundSlots    = 8
-	rulingTimeout            = 2 * time.Second
-	avatarTimeout            = 2500 * time.Millisecond
+	postHedgeDelay        = 1200 * time.Millisecond
+	storyHelperHedgeDelay = 2 * time.Second
+	profilePostsWait      = 1500 * time.Millisecond
+	helperDetachedTimeout = 25 * time.Second
+	ogPageTimeout         = 2500 * time.Millisecond
+	ogPageBytes           = 32 << 10
+	partialPostTTL        = 10 * time.Minute
+	helperBackgroundSlots = 8
+	rulingTimeout         = 2 * time.Second
+	avatarTimeout         = 2500 * time.Millisecond
 
 	rotateCooldown        = 3 * time.Second
 	helperCaptchaCooldown = time.Minute

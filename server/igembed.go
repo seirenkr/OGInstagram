@@ -83,6 +83,7 @@ func (a *App) fetchPostOG(ctx context.Context, shortcode string) (Post, *AppErro
 	}
 	post, perr := parseOGPost(shortcode, page)
 	if perr != nil {
+		perr.Final = true
 		logger(ctx).InfoContext(ctx, "og page had no card", "error", perr.logMessage(), "bytes", len(page))
 	}
 	return post, perr

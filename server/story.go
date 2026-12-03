@@ -28,7 +28,9 @@ func (a *App) getStory(ctx context.Context, username, id string, meta *fetchMeta
 	valid := validSourceModel[Story](key)
 	return a.stories.get(ctx, key, meta, func(fetchCtx context.Context) (Story, time.Duration, bool, *AppError) {
 		var sources []stagedSource[Story]
+		live := true
 		if pk, err := strconv.ParseUint(id, 10, 64); err == nil {
+			live = time.Since(time.UnixMilli(int64(pk>>23)+igEpochMs)) < 24*time.Hour
 			sources = append(sources, stagedSource[Story]{name: "story_graphql", fetch: func(ctx context.Context) (Story, *AppError) {
 				spec := webLoggedOutSpec(pkShortcode(pk))
 				spec.operation = "story_graphql"
@@ -37,10 +39,8 @@ func (a *App) getStory(ctx context.Context, username, id string, meta *fetchMeta
 					return Story{}, err
 				}
 				story, perr := parseGraphQLStory(username, id, body)
-				if live := time.Since(time.UnixMilli(int64(pk>>23)+igEpochMs)) < 24*time.Hour; live {
-					if a.storyDoor.closed(perr != nil && perr.Code == errorCodeGraphQL) {
-						return Story{}, perr
-					}
+				if live && a.storyDoor.closed(perr != nil && perr.Code == errorCodeGraphQL) {
+					return Story{}, perr
 				}
 				if perr != nil && perr.Code == errorCodeGraphQL && graphQLHidden(body) {
 					notFound := igErr(http.StatusNotFound, errorCodeMediaNotFound, "story not available")
@@ -50,9 +50,11 @@ func (a *App) getStory(ctx context.Context, username, id string, meta *fetchMeta
 				return valid(story, perr)
 			}})
 		}
-		sources = append(sources, stagedSource[Story]{name: "story_helper", after: storyHelperHedgeDelay, fetch: func(ctx context.Context) (Story, *AppError) {
-			return valid(externalHelperStoryImpl(a, ctx, username, id))
-		}})
+		if live {
+			sources = append(sources, stagedSource[Story]{name: "story_helper", after: storyHelperHedgeDelay, fetch: func(ctx context.Context) (Story, *AppError) {
+				return valid(externalHelperStoryImpl(a, ctx, username, id))
+			}})
+		}
 		if len(sources) == 1 {
 			sources[0].after = 0
 		}

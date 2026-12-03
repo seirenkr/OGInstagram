@@ -133,16 +133,6 @@ func (h *postHelper) start() {
 	})
 }
 
-func (h *postHelper) wait(ctx context.Context) (Post, *AppError) {
-	h.start()
-	select {
-	case <-h.done:
-		return h.post, h.err
-	case <-ctx.Done():
-		return Post{}, contextAppError(ctx)
-	}
-}
-
 func (h *postHelper) asked() bool {
 	select {
 	case <-h.done:
@@ -192,6 +182,7 @@ func (a *App) fetchPost(ctx context.Context, shortcode string) (post Post, ttl t
 		}
 	}()
 
+	oembed := sync.OnceValue(func() oembedOutcome { return a.fetchOembed(ctx, shortcode) })
 	sources := []stagedSource[Post]{
 		{name: "post_graphql", fetch: func(ctx context.Context) (Post, *AppError) {
 			_, body, viaV6, gqlErr := a.fetchViaProxySource(ctx, webLoggedOutSpec(shortcode))
@@ -208,31 +199,29 @@ func (a *App) fetchPost(ctx context.Context, shortcode string) (post Post, ttl t
 			return valid(post, perr)
 		}},
 		{name: "post_embed", after: postHedgeDelay, fetch: func(ctx context.Context) (Post, *AppError) {
+			if embedRuledOut(oembed()) {
+				return Post{}, igErr(http.StatusBadGateway, errorCodeUpstream, "embed skipped: oEmbed does not show this post")
+			}
 			return valid(a.fetchPostEmbed(ctx, shortcode))
 		}},
-	}
-	if externalHelperPostImpl != nil {
-		sources = append(sources, stagedSource[Post]{name: "post_helper", after: externalHelperHedgeDelay, fetch: helper.wait})
 	}
 	post, err = stagedFetch(ctx, sources...)
 	if err == nil {
 		return post, postCacheTTL(post), true, nil
 	}
 	if g := hidden.Load(); g != nil {
-		return a.hiddenPost(ctx, shortcode, helper, *g, hiddenFromV6.Load())
+		return a.hiddenPost(ctx, shortcode, helper, oembed, *g, hiddenFromV6.Load())
 	}
-	outcome := a.fetchOembed(ctx, shortcode)
-	card, cardErr := oembedVerdict(outcome, shortcode, *err)
+	card, cardErr := oembedVerdict(oembed(), shortcode, *err)
 	if card.Shortcode != "" {
 		return card, min(postCacheTTL(card), transientErrorCacheSeconds*time.Second), false, nil
 	}
 	return Post{}, 0, false, gateOrRetry(cardErr, helper)
 }
 
-func (a *App) hiddenPost(ctx context.Context, shortcode string, helper *postHelper, gating graphQLGating, fromV6 bool) (Post, time.Duration, bool, *AppError) {
-	helper.start()
+func (a *App) hiddenPost(ctx context.Context, shortcode string, helper *postHelper, oembed func() oembedOutcome, gating graphQLGating, fromV6 bool) (Post, time.Duration, bool, *AppError) {
 	oembedC := make(chan oembedOutcome, 1)
-	ogC, dcC, missingC := make(chan Post, 1), make(chan Post, 1), make(chan bool, 1)
+	ogC, dcC, missingC := make(chan *AppError, 1), make(chan Post, 1), make(chan bool, 1)
 	pending := 0
 	follow := func(f func()) {
 		pending++
@@ -254,13 +243,14 @@ func (a *App) hiddenPost(ctx context.Context, shortcode string, helper *postHelp
 			dcC <- post
 		})
 	}
+	var ogPost Post
 	fetchOG := func() {
 		follow(func() {
 			og, err := validSourceModel[Post](shortcode)(a.fetchPostOG(ctx, shortcode))
-			if err != nil {
-				og = Post{}
+			if err == nil {
+				ogPost = og
 			}
-			ogC <- og
+			ogC <- err
 		})
 	}
 	followGate := func(gatingType int) {
@@ -277,38 +267,43 @@ func (a *App) hiddenPost(ctx context.Context, shortcode string, helper *postHelp
 	var partial Post
 	var gate *AppError
 	oembedStatus := 0
-	oembedGone := false
+	classified, oembedGone, rulingGone, ogFailed := false, false, false, false
 	if !fromV6 && gating.gatingType != 0 && gating.title != "" {
-		gate = gatingError(gating.gatingType, gating.title, gating.desc, base)
+		gate, classified = gatingError(gating.gatingType, gating.title, gating.desc, base), true
 		a.publishGate(shortcode, gate)
 		followGate(gating.gatingType)
 	} else {
-		follow(func() { oembedC <- a.fetchOembed(ctx, shortcode) })
+		follow(func() { oembedC <- oembed() })
 		if fromV6 && gating.gatingType == 2 {
 			retryDC()
 		}
 	}
 
-	answer := func(helperErr *AppError) (Post, time.Duration, bool, *AppError) {
+	var helperDone chan struct{}
+	var helperErr *AppError
+	answer := func() (Post, time.Duration, bool, *AppError) {
 		switch {
 		case partial.Shortcode != "":
 			ttl := min(postCacheTTL(partial), permanentErrorCacheSeconds*time.Second)
-			if partial.Partial && !helperAsked(helperErr) || oembedStatus == http.StatusOK {
+			if oembedStatus == http.StatusOK {
 				ttl = min(ttl, transientErrorCacheSeconds*time.Second)
 			}
 			return partial, ttl, false, nil
 		case gate != nil:
 			return Post{}, 0, false, gateOrRetry(gate, helper)
-		case oembedGone && helperErr != nil && helperErr.Status == http.StatusNotFound:
+		case pending == 0 && !ogFailed && oembedGone && (rulingGone || helperErr != nil && helperErr.Status == http.StatusNotFound):
 			return Post{}, 0, false, igErr(http.StatusNotFound, errorCodeMediaNotFound, "This post isn't available.")
 		}
 		return Post{}, 0, false, &base
 	}
-	helperDone := helper.done
-	var helperErr *AppError
+	helperAsked := false
 	for {
-		if helperErr != nil && pending == 0 {
-			return answer(helperErr)
+		if pending == 0 && helperDone == nil {
+			if helperAsked || !classified || ogFailed || partial.Shortcode != "" || oembedGone && rulingGone {
+				return answer()
+			}
+			helperAsked, helperDone = true, helper.done
+			helper.start()
 		}
 		select {
 		case <-helperDone:
@@ -320,6 +315,7 @@ func (a *App) hiddenPost(ctx context.Context, shortcode string, helper *postHelp
 			pending--
 			oembedStatus = o.status
 			card, cardErr := oembedVerdict(o, shortcode, base)
+			classified = card.Shortcode != "" || cardErr.CardTitle != "" || oembedNotFound(o)
 			switch {
 			case card.Shortcode != "":
 				partial = card
@@ -334,26 +330,24 @@ func (a *App) hiddenPost(ctx context.Context, shortcode string, helper *postHelp
 				follow(func() {
 					missingC <- a.mediaMissing(ctx, shortcode)
 				})
+				fetchOG()
 			}
-		case og := <-ogC:
+		case err := <-ogC:
 			pending--
-			if og.Shortcode != "" {
-				partial = og
-				a.ogPosts.put(ctx, shortcode, og, min(postCacheTTL(og), partialPostTTL))
+			if err == nil {
+				partial = ogPost
+				a.ogPosts.put(ctx, shortcode, partial, min(postCacheTTL(partial), partialPostTTL))
 			}
+			ogFailed = err != nil && !err.Final && err.Code != errorCodeNotFound
 		case post := <-dcC:
 			pending--
 			if post.Shortcode != "" {
 				return post, postCacheTTL(post), true, nil
 			}
-		case missing := <-missingC:
+		case rulingGone = <-missingC:
 			pending--
-			if missing {
-				helper.cancel()
-				return Post{}, 0, false, igErr(http.StatusNotFound, errorCodeMediaNotFound, "This post isn't available.")
-			}
 		case <-ctx.Done():
-			return answer(contextAppError(ctx))
+			return answer()
 		}
 	}
 }
