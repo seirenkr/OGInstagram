@@ -134,7 +134,7 @@ func TestModelStoreReplacesAndSweepsExpired(t *testing.T) {
 		if err := s.state.QueryRow("SELECT group_concat(key) FROM (SELECT key FROM models ORDER BY key)").Scan(&keys); err != nil || keys != "a,c" {
 			t.Fatalf("keys=%q, %v; want a,c", keys, err)
 		}
-		if value, _, err := s.getModel(ctx, "post", "a"); err != nil || string(value) != `{"value":"longer"}` {
+		if value, _, _, err := s.getModel(ctx, "post", "a"); err != nil || string(value) != `{"value":"longer"}` {
 			t.Fatalf("replacement=%s, %v", value, err)
 		}
 		var pages int
@@ -213,7 +213,7 @@ func TestOpenDropsOldCapacitySchema(t *testing.T) {
 	if err = s.putModel(ctx, "post", "a", []byte(`{"value":2}`), time.Now().Add(time.Hour)); err != nil {
 		t.Fatal(err)
 	}
-	if value, _, err := s.getModel(ctx, "post", "a"); err != nil || string(value) != `{"value":2}` {
+	if value, _, _, err := s.getModel(ctx, "post", "a"); err != nil || string(value) != `{"value":2}` {
 		t.Fatalf("model=%s, %v", value, err)
 	}
 }

@@ -38,8 +38,8 @@ type fetchSpec struct {
 	advisory        bool
 	maxBytes        int
 	dcRecheck       func(body string) bool
-	dcLite          *fetchSpec
-	dcLiteBody      func(out string) (body string, answered bool)
+	dcLitePK        string
+	stopAfter       string
 	recheckSoftFail bool
 	ipv6Budget      time.Duration
 	dcTimeout       time.Duration
@@ -158,7 +158,7 @@ func fetchRequest(ctx context.Context, client *http.Client, spec fetchSpec) (sta
 	default:
 		return status, "", igErr(http.StatusBadGateway, errorCodeUpstream, spec.subject+" returned an unsupported encoding")
 	}
-	raw, readErr := io.ReadAll(io.LimitReader(body, readLimit+1))
+	raw, readErr := readUntil(io.LimitReader(body, readLimit+1), spec.stopAfter)
 	if ctx.Err() != nil {
 		return status, "", contextAppError(ctx)
 	}
@@ -179,6 +179,27 @@ func fetchRequest(ctx context.Context, client *http.Client, spec fetchSpec) (sta
 		return status, "", err
 	}
 	return status, string(raw), nil
+}
+
+func readUntil(r io.Reader, marker string) ([]byte, error) {
+	if marker == "" {
+		return io.ReadAll(r)
+	}
+	var raw []byte
+	chunk := make([]byte, 2<<10)
+	for {
+		n, err := r.Read(chunk)
+		raw = append(raw, chunk[:n]...)
+		if i := bytes.Index(raw, []byte(marker)); i >= 0 && bytes.Contains(raw[i:], []byte("/>")) {
+			return raw, nil
+		}
+		if err == io.EOF {
+			return raw, nil
+		}
+		if err != nil {
+			return raw, err
+		}
+	}
 }
 
 var outboundBytes sync.Map
@@ -207,15 +228,17 @@ func webLoggedOutSpec(shortcode string) fetchSpec {
 	}
 	spec := loggedOutQuerySpec("post", "PolarisLoggedOutDesktopWWWPostRootContentQuery", instagramWebLoggedOutDocID, map[string]any{"media_id": pk})
 	spec.dcRecheck = mutedMusic
-	lite := liteQuerySpec("", "PolarisOwnerToTimelineMediaLoggedOutQuery", ownerTimelineDocID, map[string]any{
-		"owner_id": "0", "additional_media_to_fetch": []string{pk},
+	spec.dcLitePK = pk
+	return spec
+}
+
+func ownerTimelineSpec(pks []string) fetchSpec {
+	return liteQuerySpec("", "PolarisOwnerToTimelineMediaLoggedOutQuery", ownerTimelineDocID, map[string]any{
+		"owner_id": "0", "additional_media_to_fetch": pks,
 		"__relay_internal__pv__PolarisProductTagIndicatorEnabledrelayprovider":  false,
 		"__relay_internal__pv__PolarisShortDramaEnabledrelayprovider":           false,
 		"__relay_internal__pv__PolarisThreadsStyleCommentsEnabledrelayprovider": false,
 	})
-	spec.dcLite = &lite
-	spec.dcLiteBody = func(out string) (string, bool) { return ownerTimelineBody(out, pk) }
-	return spec
 }
 
 func ownerTimelineBody(out, pk string) (string, bool) {
@@ -464,8 +487,8 @@ func (a *App) fetchViaProxySource(ctx context.Context, spec fetchSpec) (int, str
 }
 
 func (a *App) fetchDC(ctx context.Context, spec fetchSpec, limit, hungAfter time.Duration) (int, string, *AppError) {
-	if spec.dcLite != nil {
-		if out, ok := a.fetchDCLite(ctx, spec, limit, hungAfter); ok {
+	if spec.dcLitePK != "" {
+		if out, ok := a.fetchLite(ctx, spec, limit, hungAfter); ok {
 			return http.StatusOK, out, nil
 		}
 	}
@@ -489,8 +512,8 @@ func (a *App) fetchDC(ctx context.Context, spec fetchSpec, limit, hungAfter time
 	return status, out, err
 }
 
-func (a *App) fetchDCLite(ctx context.Context, spec fetchSpec, limit, hungAfter time.Duration) (string, bool) {
-	lite := *spec.dcLite
+func (a *App) fetchLite(ctx context.Context, spec fetchSpec, limit, hungAfter time.Duration) (string, bool) {
+	lite := ownerTimelineSpec([]string{spec.dcLitePK})
 	lite.operation = spec.operation + "_lite"
 	gate := a.dcGate(lite.operation)
 	if !gate.allow() {
@@ -498,20 +521,18 @@ func (a *App) fetchDCLite(ctx context.Context, spec fetchSpec, limit, hungAfter 
 	}
 	started := time.Now()
 	_, out, err := a.fetchOn(ctx, a.pool, lite, limit, hungAfter)
-	if err != nil {
-		if err.Ephemeral {
-			gate.release(started)
-		} else {
-			gate.fail(lite.operation)
-		}
-		return "", false
+	if err != nil && err.Code == errorCodeRateLimited {
+		_, out, err = a.fetchOn(ctx, a.pool, lite, limit, hungAfter)
 	}
-	body, answered := spec.dcLiteBody(out)
-	if !answered {
+	body, answered := ownerTimelineBody(out, spec.dcLitePK)
+	switch {
+	case err == nil && answered:
+		gate.ok(lite.operation, started)
+	case err != nil && err.Ephemeral:
+		gate.release(started)
+	default:
 		gate.fail(lite.operation)
-		return "", false
 	}
-	gate.ok(lite.operation, started)
 	return body, body != ""
 }
 

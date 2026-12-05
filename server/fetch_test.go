@@ -99,10 +99,26 @@ func TestWebLoggedOutSpec(t *testing.T) {
 	if v := vals.Get("variables"); v != `{"media_id":"3928396500541181492"}` {
 		t.Errorf("variables should hold the media pk, got %q", v)
 	}
-	lite, err := url.ParseQuery(spec.dcLite.body)
-	if err != nil || spec.dcLite.url != "https://i.instagram.com/api/graphql/" || len(lite) != 2 || lite.Get("doc_id") != ownerTimelineDocID ||
-		gjson.Get(lite.Get("variables"), "additional_media_to_fetch.0").String() != "3928396500541181492" || gjson.Get(lite.Get("variables"), "owner_id").String() != "0" {
-		t.Errorf("lite spec = %s %v (%v); want only doc_id and variables naming the pk on i.", spec.dcLite.url, lite, err)
+	liteSpec := ownerTimelineSpec([]string{spec.dcLitePK, "7"})
+	lite, err := url.ParseQuery(liteSpec.body)
+	if err != nil || liteSpec.url != "https://i.instagram.com/api/graphql/" || len(lite) != 2 || lite.Get("doc_id") != ownerTimelineDocID ||
+		gjson.Get(lite.Get("variables"), "additional_media_to_fetch").Raw != `["3928396500541181492","7"]` || gjson.Get(lite.Get("variables"), "owner_id").String() != "0" {
+		t.Errorf("lite spec = %s %v (%v); want only doc_id and variables naming the pks on i.", liteSpec.url, lite, err)
+	}
+}
+
+func TestReadUntilStopsAfterMarkerTag(t *testing.T) {
+	page := `<meta property="og:image" content="a" /><meta property="og:description" content="b" />` + strings.Repeat("x", 64<<10)
+	reader := strings.NewReader(page)
+	raw, err := readUntil(reader, `property="og:description"`)
+	if err != nil || !strings.Contains(string(raw), `content="b" />`) || len(raw) > 4<<10 {
+		t.Fatalf("read %d bytes, err %v; want to stop right after the tag", len(raw), err)
+	}
+	if raw, _ = readUntil(strings.NewReader(page), ""); len(raw) != len(page) {
+		t.Fatalf("no marker read %d of %d bytes", len(raw), len(page))
+	}
+	if raw, _ = readUntil(strings.NewReader("short"), "absent"); string(raw) != "short" {
+		t.Fatalf("missing marker read %q", raw)
 	}
 }
 

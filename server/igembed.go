@@ -75,6 +75,7 @@ func (a *App) fetchPostOG(ctx context.Context, shortcode string) (Post, *AppErro
 	defer cancel()
 	spec := pageSpec("og_page", instagramOrigin+"/p/"+url.PathEscape(shortcode)+"/")
 	spec.maxBytes = ogPageBytes
+	spec.stopAfter = `property="og:description"`
 	spec.ipv6Budget = ogPageIPv6Budget
 	spec.dcRecheck = func(page string) bool { return !strings.Contains(page, `property="og:url"`) }
 	_, page, err := a.fetchViaProxy(ctx, spec)

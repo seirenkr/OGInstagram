@@ -222,7 +222,7 @@ func (g *Gateway) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 }
 
 func offloadEdgeTTL(link *url.URL, location string, now time.Time) int {
-	ttl := cacheTTLFromURLs(location)
+	ttl := reuseTTLFromURLs(location)
 	if exp, err := strconv.ParseInt(link.Query().Get("exp"), 10, 64); err == nil {
 		ttl = min(ttl, time.Unix(exp, 0).Sub(now))
 	}

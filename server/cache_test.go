@@ -2,6 +2,8 @@ package main
 
 import (
 	"context"
+	"database/sql"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -434,4 +436,98 @@ func TestCacheErrorTTLIsCappedByErrorPolicy(t *testing.T) {
 	if e, ok := c.localGet("bob"); !ok || time.Until(e.expiresAt) > time.Duration(transientErrorCacheSeconds+1)*time.Second {
 		t.Fatalf("shortened not_found TTL = %v, want <= %ds", time.Until(e.expiresAt), transientErrorCacheSeconds)
 	}
+}
+
+func TestCacheGetFreshRefetchesUnusableEntries(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		store := newTestStore(t)
+		c := newPersistentCache[int](store, "post", make(chan struct{}, 1), 4096)
+		var fetches atomic.Int32
+		fetch := func(context.Context) (int, time.Duration, bool, *AppError) {
+			return int(fetches.Add(1)), time.Hour, true, nil
+		}
+		ctx := context.Background()
+		never := func(int, time.Time) bool { return false }
+		young := func(_ int, storedAt time.Time) bool { return time.Since(storedAt) < 10*time.Minute }
+
+		if v, _ := c.get(ctx, "k", nil, fetch); v != 1 {
+			t.Fatal(v)
+		}
+		synctest.Wait()
+		if v, _ := c.getFresh(ctx, "k", nil, young, fetch); v != 1 {
+			t.Fatalf("a usable entry was refetched: %d", v)
+		}
+		time.Sleep(20 * time.Minute)
+		if v, _ := c.getFresh(ctx, "k", nil, young, fetch); v != 2 {
+			t.Fatalf("an unusable entry was served: %d", v)
+		}
+		synctest.Wait()
+
+		restarted := newPersistentCache[int](store, "post", make(chan struct{}, 1), 4096)
+		if v, _ := restarted.getFresh(ctx, "k", nil, never, fetch); v != 3 {
+			t.Fatalf("an unusable stored row was served: %d", v)
+		}
+		synctest.Wait()
+		body, _, storedAt, err := store.getModel(ctx, "post", "k")
+		if err != nil || len(body) < 2 || body[0] != 0x1f || body[1] != 0x8b || time.Since(storedAt) != 0 {
+			t.Fatalf("stored row = %q stored %s ago, err %v; want a gzip row stored now", body, time.Since(storedAt), err)
+		}
+
+		gone := func(context.Context) (int, time.Duration, bool, *AppError) {
+			return 0, 0, false, igErr(http.StatusNotFound, errorCodeMediaNotFound, "gone")
+		}
+		if _, err := restarted.getFresh(ctx, "k", nil, never, gone); err == nil {
+			t.Fatal("want the permanent error")
+		}
+		synctest.Wait()
+		if _, _, _, err := store.getModel(ctx, "post", "k"); !errors.Is(err, sql.ErrNoRows) {
+			t.Fatalf("a permanent error left the stored row: %v", err)
+		}
+
+		if err := store.putModel(ctx, "post", "plain", []byte(`{"value":7}`), time.Now().Add(time.Hour)); err != nil {
+			t.Fatal(err)
+		}
+		if v, _ := restarted.get(ctx, "plain", nil, fetch); v != 7 {
+			t.Fatalf("an uncompressed row read as %d", v)
+		}
+	})
+}
+
+func TestStoredPostReusedUntilItsLinksExpire(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		oe := func(d time.Duration) string { return strconv.FormatInt(time.Now().Add(d).Unix(), 16) }
+		var calls atomic.Int32
+		client := &http.Client{Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+			calls.Add(1)
+			return mediaTestResponse(r, http.StatusOK, nil, []byte(`{"data":{"xdt_get_owner_to_timeline_media_logged_out":{"edges":[{"node":{"pk":"`+
+				shortcodePK("DaD8phTyclR").String()+`","code":"DaD8phTyclR","user":{"username":"instagram","profile_pic_url":"https://scontent.cdninstagram.com/a.jpg?oe=`+oe(105*time.Hour)+`"},`+
+				`"image_versions2":{"candidates":[{"url":"https://scontent.cdninstagram.com/t.jpg?oe=`+oe(105*time.Hour)+`"}]},`+
+				`"video_versions":[{"url":"https://scontent.cdninstagram.com/v.mp4?oe=`+oe(33*time.Hour)+`"}],"media_type":2}}]}}}`)), nil
+		})}
+		a := newApp(Config{BaseURL: "https://example.test", Store: newTestStore(t)}, &SessionPool{sessions: []*Session{{name: "us-1", client: client}}}, mustOffloadSigner(testOffloadSigningKeys))
+		get := func(path string) resp {
+			return serveApp(t, a, httptest.NewRequest(http.MethodGet, "https://example.test"+path, nil))
+		}
+
+		if r := get("/reel/DaD8phTyclR"); r.status != http.StatusOK || calls.Load() != 1 {
+			t.Fatalf("card = %d after %d fetches", r.status, calls.Load())
+		}
+		time.Sleep(30 * time.Hour)
+		if r := get("/offload/DaD8phTyclR/1?thumbnail"); r.status != http.StatusFound || calls.Load() != 1 {
+			t.Fatalf("thumbnail = %d after %d fetches; want the stored address reused", r.status, calls.Load())
+		}
+		if r := get("/reel/DaD8phTyclR"); r.status != http.StatusOK || calls.Load() != 1 {
+			t.Fatalf("day-old card = %d after %d fetches; want the stored post reused", r.status, calls.Load())
+		}
+		time.Sleep(33 * time.Hour)
+		if r := get("/offload/DaD8phTyclR/1?thumbnail"); r.status != http.StatusFound || calls.Load() != 1 {
+			t.Fatalf("thumbnail = %d after %d fetches; want the stored address reused", r.status, calls.Load())
+		}
+		if r := get("/reel/DaD8phTyclR"); r.status != http.StatusOK || calls.Load() != 2 {
+			t.Fatalf("card with an expired video = %d after %d fetches; want one new fetch", r.status, calls.Load())
+		}
+		if r := get("/offload/DaD8phTyclR/1"); r.status != http.StatusFound || calls.Load() != 2 {
+			t.Fatalf("video = %d after %d fetches; want the refreshed address reused", r.status, calls.Load())
+		}
+	})
 }

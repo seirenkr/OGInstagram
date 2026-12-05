@@ -31,6 +31,7 @@ type App struct {
 	storyDoor   storySideDoor
 
 	gateNotices sync.Map
+	postMisses  sync.Map
 }
 
 func newApp(cfg Config, pool *SessionPool, signer offloadSigner) *App {
@@ -60,10 +61,26 @@ func newApp(cfg Config, pool *SessionPool, signer offloadSigner) *App {
 type fetchMeta struct{ fetched bool }
 
 func (a *App) getPost(ctx context.Context, shortcode string, meta *fetchMeta) (Post, *AppError) {
+	return a.getPostFor(ctx, shortcode, meta, cardFresh)
+}
+
+func cardFresh(post Post, storedAt time.Time) bool {
+	if !liveURL(post.ProfilePic, storedAt) {
+		return false
+	}
+	for _, att := range post.Attachments {
+		if !liveURL(att.URL, storedAt) || !liveURL(att.Thumbnail, storedAt) {
+			return false
+		}
+	}
+	return true
+}
+
+func (a *App) getPostFor(ctx context.Context, shortcode string, meta *fetchMeta, usable func(Post, time.Time) bool) (Post, *AppError) {
 	if !validPostShortcode(shortcode) {
 		return Post{}, igErr(404, errorCodeNotFound, "invalid shortcode")
 	}
-	post, err := a.posts.get(ctx, shortcode, meta, func(fetchCtx context.Context) (Post, time.Duration, bool, *AppError) {
+	post, err := a.posts.getFresh(ctx, shortcode, meta, usable, func(fetchCtx context.Context) (Post, time.Duration, bool, *AppError) {
 		return a.fetchPost(fetchCtx, shortcode)
 	})
 	if err != nil && ctx.Err() == context.DeadlineExceeded {
@@ -84,7 +101,7 @@ func postCacheTTL(post Post) time.Duration {
 	for _, att := range post.Attachments {
 		urls = append(urls, att.URL, att.Thumbnail)
 	}
-	return cacheTTLFromURLs(urls...)
+	return reuseTTLFromURLs(urls...)
 }
 
 func helperAsked(err *AppError) bool {
@@ -167,6 +184,9 @@ func (a *App) keepAfterFlight(h *postHelper, shortcode string) {
 }
 
 func (a *App) fetchPost(ctx context.Context, shortcode string) (post Post, ttl time.Duration, persist bool, err *AppError) {
+	if miss, ok := a.postMisses.Load(shortcode); ok {
+		return Post{}, 0, false, miss.(*AppError)
+	}
 	valid := validSourceModel[Post](shortcode)
 	helper := a.newPostHelper(ctx, shortcode)
 	var hidden atomic.Pointer[graphQLGating]
@@ -176,6 +196,13 @@ func (a *App) fetchPost(ctx context.Context, shortcode string) (post Post, ttl t
 			a.keepAfterFlight(helper, shortcode)
 		} else {
 			helper.cancel()
+		}
+		if miss := err; hidden.Load() != nil && miss != nil && !isTransient(miss.Code) {
+			a.postMisses.Store(shortcode, miss)
+			time.AfterFunc(postMissTTL, func() { a.postMisses.CompareAndDelete(shortcode, miss) })
+		}
+		if err == nil && !post.Partial {
+			a.ogPosts.dropLocal(shortcode)
 		}
 		if err == nil && post.CreatedAt.IsZero() {
 			post.CreatedAt = shortcodeTime(shortcode)
@@ -284,7 +311,7 @@ func (a *App) hiddenPost(ctx context.Context, shortcode string, helper *postHelp
 	answer := func() (Post, time.Duration, bool, *AppError) {
 		switch {
 		case partial.Shortcode != "":
-			ttl := min(postCacheTTL(partial), permanentErrorCacheSeconds*time.Second)
+			ttl := min(postCacheTTL(partial), partialReuseTTL)
 			if oembedStatus == http.StatusOK {
 				ttl = min(ttl, transientErrorCacheSeconds*time.Second)
 			}
@@ -319,7 +346,7 @@ func (a *App) hiddenPost(ctx context.Context, shortcode string, helper *postHelp
 			switch {
 			case card.Shortcode != "":
 				partial = card
-				a.ogPosts.put(ctx, shortcode, card, min(postCacheTTL(card), partialPostTTL))
+				a.ogPosts.put(ctx, shortcode, card, min(postCacheTTL(card), partialReuseTTL))
 				retryDC()
 			case cardErr.CardTitle != "":
 				gate = cardErr
@@ -336,7 +363,7 @@ func (a *App) hiddenPost(ctx context.Context, shortcode string, helper *postHelp
 			pending--
 			if err == nil {
 				partial = ogPost
-				a.ogPosts.put(ctx, shortcode, partial, min(postCacheTTL(partial), partialPostTTL))
+				a.ogPosts.put(ctx, shortcode, partial, min(postCacheTTL(partial), partialReuseTTL))
 			}
 			ogFailed = err != nil && !err.Final && err.Code != errorCodeNotFound
 		case post := <-dcC:
@@ -373,5 +400,7 @@ func (a *App) storeHelperPost(ctx context.Context, shortcode string, post Post) 
 	if post.CreatedAt.IsZero() {
 		post.CreatedAt = shortcodeTime(shortcode)
 	}
+	a.postMisses.Delete(shortcode)
+	a.ogPosts.dropLocal(shortcode)
 	a.posts.putAfterFlight(ctx, shortcode, post, postCacheTTL(post))
 }

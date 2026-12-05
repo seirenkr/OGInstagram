@@ -1,10 +1,13 @@
 package main
 
 import (
+	"bytes"
+	"compress/gzip"
 	"context"
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"net/url"
 	"runtime/debug"
@@ -27,7 +30,12 @@ type cacheEntry[V any] struct {
 	value     V
 	err       *AppError
 	expiresAt time.Time
+	storedAt  time.Time
 	size      int64
+}
+
+func (e *cacheEntry[V]) usable(ok func(V, time.Time) bool) bool {
+	return ok == nil || e.err != nil || ok(e.value, e.storedAt)
 }
 
 type flightCall[V any] struct {
@@ -68,24 +76,28 @@ func newPersistentCache[V any](store *localStore, kind string, fetchSlots chan s
 }
 
 func (c *cache[V]) get(ctx context.Context, key string, meta *fetchMeta, fetch func(context.Context) (V, time.Duration, bool, *AppError)) (V, *AppError) {
+	return c.getFresh(ctx, key, meta, nil, fetch)
+}
+
+func (c *cache[V]) getFresh(ctx context.Context, key string, meta *fetchMeta, usable func(V, time.Time) bool, fetch func(context.Context) (V, time.Duration, bool, *AppError)) (V, *AppError) {
 	if ctx.Err() != nil {
 		var zero V
 		return zero, contextAppError(ctx)
 	}
-	if e, ok := c.localGet(key); ok {
+	if e, ok := c.localGet(key); ok && e.usable(usable) {
 		return e.value, e.err
 	}
 
 	c.flightMu.Lock()
 	call, exists := c.flight[key]
 	if !exists {
-		if e, ok := c.localGet(key); ok {
+		if e, ok := c.localGet(key); ok && e.usable(usable) {
 			c.flightMu.Unlock()
 			return e.value, e.err
 		}
 		call = &flightCall[V]{done: make(chan struct{})}
 		c.flight[key] = call
-		go c.runFlight(ctx, key, call, fetch)
+		go c.runFlight(ctx, key, call, usable, fetch)
 	}
 	c.flightMu.Unlock()
 
@@ -108,6 +120,7 @@ func (c *cache[V]) runFlight(
 	requestCtx context.Context,
 	key string,
 	call *flightCall[V],
+	usable func(V, time.Time) bool,
 	fetch func(context.Context) (V, time.Duration, bool, *AppError),
 ) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(requestCtx), c.workTimeout)
@@ -120,7 +133,7 @@ func (c *cache[V]) runFlight(
 	})
 	defer release()
 
-	if entry, ok := c.persistentGet(ctx, key); ok {
+	if entry, ok := c.persistentGet(ctx, key); ok && entry.usable(usable) {
 		call.value = entry.value
 		c.storeLocal(key, entry)
 		return
@@ -173,13 +186,21 @@ func (c *cache[V]) runFlight(
 		return
 	}
 
-	entry := &cacheEntry[V]{value: value, err: err, expiresAt: time.Now().Add(ttl)}
+	now := time.Now()
+	entry := &cacheEntry[V]{value: value, err: err, expiresAt: now.Add(ttl), storedAt: now}
 	c.storeLocal(key, entry)
 	release()
-	if c.store != nil && err == nil && persist {
-		putCtx, cancelPut := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
-		defer cancelPut()
+	if c.store == nil {
+		return
+	}
+	putCtx, cancelPut := context.WithTimeout(context.WithoutCancel(ctx), time.Second)
+	defer cancelPut()
+	if err == nil && persist {
 		c.persistentPut(putCtx, key, entry)
+	} else if err != nil && !isTransient(err.Code) {
+		if derr := c.store.deleteModel(putCtx, c.storeKind, key); derr != nil {
+			c.logError(putCtx, "delete", "storage", derr)
+		}
 	}
 }
 
@@ -188,7 +209,8 @@ func (c *cache[V]) put(ctx context.Context, key string, value V, ttl time.Durati
 	if !ok || ttl <= 0 {
 		return
 	}
-	entry := &cacheEntry[V]{value: value, expiresAt: time.Now().Add(ttl)}
+	now := time.Now()
+	entry := &cacheEntry[V]{value: value, expiresAt: now.Add(ttl), storedAt: now}
 	if c.store != nil {
 		c.persistentPut(ctx, key, entry)
 	}
@@ -213,12 +235,16 @@ func (c *cache[V]) persistentGet(ctx context.Context, key string) (*cacheEntry[V
 	if c.store == nil {
 		return nil, false
 	}
-	body, expiresAt, err := c.store.getModel(ctx, c.storeKind, key)
+	body, expiresAt, storedAt, err := c.store.getModel(ctx, c.storeKind, key)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, false
 	}
 	if err != nil {
 		c.logError(ctx, "get", "storage", err)
+		return nil, false
+	}
+	if body, err = unpackModel(body); err != nil {
+		c.logError(ctx, "get", "decode", err)
 		return nil, false
 	}
 	var payload cachePayload[V]
@@ -231,7 +257,26 @@ func (c *cache[V]) persistentGet(ctx context.Context, key string) (*cacheEntry[V
 		c.logError(ctx, "get", "invalid_value", nil)
 		return nil, false
 	}
-	return &cacheEntry[V]{value: value, expiresAt: expiresAt}, true
+	return &cacheEntry[V]{value: value, expiresAt: expiresAt, storedAt: storedAt}, true
+}
+
+func packModel(body []byte) []byte {
+	var packed bytes.Buffer
+	w, _ := gzip.NewWriterLevel(&packed, gzip.BestSpeed)
+	_, _ = w.Write(body)
+	_ = w.Close()
+	return packed.Bytes()
+}
+
+func unpackModel(body []byte) ([]byte, error) {
+	if len(body) < 2 || body[0] != 0x1f || body[1] != 0x8b {
+		return body, nil
+	}
+	r, err := gzip.NewReader(bytes.NewReader(body))
+	if err != nil {
+		return nil, err
+	}
+	return io.ReadAll(r)
 }
 
 func (c *cache[V]) persistentPut(ctx context.Context, key string, entry *cacheEntry[V]) {
@@ -240,7 +285,7 @@ func (c *cache[V]) persistentPut(ctx context.Context, key string, entry *cacheEn
 		c.logError(ctx, "put", "encode", err)
 		return
 	}
-	if err = c.store.putModel(ctx, c.storeKind, key, body, entry.expiresAt); err != nil {
+	if err = c.store.putModel(ctx, c.storeKind, key, packModel(body), entry.expiresAt); err != nil {
 		c.logError(ctx, "put", "storage", err)
 	}
 }
@@ -270,6 +315,14 @@ func (c *cache[V]) localGet(key string) (*cacheEntry[V], bool) {
 	return nil, false
 }
 
+func (c *cache[V]) dropLocal(key string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if entry, ok := c.entries[key]; ok {
+		c.removeLocalLocked(key, entry)
+	}
+}
+
 func (c *cache[V]) removeLocalLocked(key string, entry *cacheEntry[V]) {
 	entries, order := c.entries, &c.order
 	if entry.err != nil {
@@ -284,6 +337,9 @@ func (c *cache[V]) removeLocalLocked(key string, entry *cacheEntry[V]) {
 }
 
 func (c *cache[V]) storeLocal(key string, entry *cacheEntry[V]) {
+	if entry.storedAt.IsZero() {
+		entry.storedAt = time.Now()
+	}
 	if entry.err == nil {
 		entry.size = cacheEntryMemorySize(key, entry)
 		if entry.size <= 0 || entry.size > c.maxBytes {

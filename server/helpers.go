@@ -158,6 +158,7 @@ func isoTime(t time.Time) string {
 const (
 	cdnFallbackTTL = 24 * time.Hour
 	cdnTTLMargin   = 30 * time.Minute
+	cdnReuseMax    = 7 * 24 * time.Hour
 )
 
 func cdnExpiry(rawURL string) (time.Time, bool) {
@@ -180,6 +181,23 @@ func cacheTTLFromURLs(urls ...string) time.Duration {
 		}
 	}
 	return ttl
+}
+
+func reuseTTLFromURLs(urls ...string) time.Duration {
+	ttl := cacheTTLFromURLs(urls...)
+	for _, u := range urls {
+		if expiry, ok := cdnExpiry(u); ok {
+			ttl = max(ttl, time.Until(expiry)-cdnTTLMargin)
+		}
+	}
+	return min(ttl, cdnReuseMax)
+}
+
+func liveURL(rawURL string, storedAt time.Time) bool {
+	if expiry, ok := cdnExpiry(rawURL); ok {
+		return time.Until(expiry) > cdnTTLMargin || time.Since(storedAt) < time.Minute
+	}
+	return time.Since(storedAt) < cdnFallbackTTL
 }
 
 func mediaIndexFor(post Post, requested int) int {

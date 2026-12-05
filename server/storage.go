@@ -151,11 +151,16 @@ func (s *localStore) Close() error {
 	return errors.Join(err, s.state.Close())
 }
 
-func (s *localStore) getModel(ctx context.Context, kind, key string) ([]byte, time.Time, error) {
+func (s *localStore) getModel(ctx context.Context, kind, key string) ([]byte, time.Time, time.Time, error) {
 	var value []byte
-	var expires int64
-	err := s.state.QueryRowContext(ctx, "SELECT value, expires_at FROM models WHERE kind = ? AND key = ? AND expires_at > ?", kind, key, time.Now().UnixMilli()).Scan(&value, &expires)
-	return value, time.UnixMilli(expires), err
+	var expires, stored int64
+	err := s.state.QueryRowContext(ctx, "SELECT value, expires_at, stored_at FROM models WHERE kind = ? AND key = ? AND expires_at > ?", kind, key, time.Now().UnixMilli()).Scan(&value, &expires, &stored)
+	return value, time.UnixMilli(expires), time.UnixMilli(stored), err
+}
+
+func (s *localStore) deleteModel(ctx context.Context, kind, key string) error {
+	_, err := s.state.ExecContext(ctx, "DELETE FROM models WHERE kind = ? AND key = ?", kind, key)
+	return err
 }
 
 func (s *localStore) putModel(ctx context.Context, kind, key string, value []byte, expires time.Time) error {

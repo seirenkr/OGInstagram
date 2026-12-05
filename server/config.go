@@ -60,6 +60,8 @@ const (
 	ogPageTimeout         = 2500 * time.Millisecond
 	ogPageBytes           = 32 << 10
 	partialPostTTL        = 10 * time.Minute
+	partialReuseTTL       = 24 * time.Hour
+	postMissTTL           = 24 * time.Hour
 	helperBackgroundSlots = 8
 	rulingTimeout         = 2 * time.Second
 	avatarTimeout         = 2500 * time.Millisecond

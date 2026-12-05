@@ -138,6 +138,11 @@ func TestGoneNeedsRulingOembedAndPageToAgree(t *testing.T) {
 			if helpers.Load() != 0 {
 				t.Fatal("a gone post went to the helper")
 			}
+			asked := f.count("lite") + f.count("gql") + f.count("oembed")
+			time.Sleep(2 * permanentErrorCacheSeconds * time.Second)
+			if _, err := a.getPost(context.Background(), "ABC123", nil); err == nil || err.Code != errorCodeMediaNotFound || f.count("lite")+f.count("gql")+f.count("oembed") != asked {
+				t.Fatalf("second look = %v after %d more requests; want the remembered verdict", err, f.count("lite")+f.count("gql")+f.count("oembed")-asked)
+			}
 		})
 	})
 	t.Run("gone while helper paused or disabled", func(t *testing.T) {
@@ -346,8 +351,8 @@ func TestPostLevelGateGetsOGCard(t *testing.T) {
 		if f.count("og") != 1 || helpers.Load() != 0 {
 			t.Fatalf("og pages=%d helpers=%d; want one page and no helper", f.count("og"), helpers.Load())
 		}
-		if entry, ok := a.posts.localGet("ABC123"); !ok || time.Until(entry.expiresAt) != permanentErrorCacheSeconds*time.Second {
-			t.Fatalf("partial post cached=%v, want TTL %ds", ok, permanentErrorCacheSeconds)
+		if entry, ok := a.posts.localGet("ABC123"); !ok || time.Until(entry.expiresAt) != partialReuseTTL {
+			t.Fatalf("partial post cached=%v, want TTL %s", ok, partialReuseTTL)
 		}
 		synctest.Wait()
 		var writes int
@@ -742,6 +747,9 @@ func TestOembedVerdictPicksTheFollowUp(t *testing.T) {
 				post, err := a.getPost(context.Background(), "ABC123", nil)
 				if tc.dcRetry && (err != nil || post.Partial || post.Username != "instagram") {
 					t.Fatalf("getPost = %+v, %v; want the DC GraphQL post", post, err)
+				}
+				if _, kept := a.ogPosts.localGet("ABC123"); tc.dcRetry && kept {
+					t.Fatal("a full post must drop the stored partial card")
 				}
 				if got := f.count("gql"); (got == 1) != tc.dcRetry || v6GQL.Load() != 1 {
 					t.Fatalf("DC GraphQL calls = %d, IPv6 = %d; want DC retry %t", got, v6GQL.Load(), tc.dcRetry)

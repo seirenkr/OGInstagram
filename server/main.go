@@ -313,10 +313,20 @@ func (a *App) handleOffload(req *http.Request, shortcode string, index int, avat
 	fallback := instagramOrigin + "/p/" + url.PathEscape(shortcode) + "/"
 	var post Post
 	var err *AppError
+	wanted := func(p Post, storedAt time.Time) bool {
+		if avatar {
+			return liveURL(p.ProfilePic, storedAt)
+		}
+		media := p.Attachments[mediaIndexFor(p, index)]
+		if req.URL.Query().Has("thumbnail") {
+			return liveURL(media.Thumbnail, storedAt)
+		}
+		return liveURL(media.URL, storedAt)
+	}
 	og, partial := a.ogPosts.localGet(shortcode)
 	if _, cached := a.posts.localGet(shortcode); partial && !cached {
 		post = og.value
-	} else if post, err = a.getPost(req.Context(), shortcode, meta); err != nil {
+	} else if post, err = a.getPostFor(req.Context(), shortcode, meta, wanted); err != nil {
 		return tagFetch(offloadErrorResp(err, fallback), meta)
 	}
 	if post.Partial && !avatar && index > 0 {

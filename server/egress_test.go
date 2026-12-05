@@ -98,8 +98,7 @@ func TestDCGatePausesAnOperationEveryExitRefuses(t *testing.T) {
 		}
 		return mediaTestResponse(r, 200, nil, []byte(body)), nil
 	})}
-	pool := &SessionPool{}
-	// Rotation swaps in a real client, so every refused attempt needs its own session.
+	pool := &SessionPool{newClient: func(*url.URL) *http.Client { return client }}
 	for i := range ipv6Window + 2 {
 		pool.sessions = append(pool.sessions, &Session{name: "us-" + strconv.Itoa(i), addr: -1, client: client})
 	}

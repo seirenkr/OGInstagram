@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"strconv"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -165,9 +166,18 @@ func newSessionPool(cfg Config) *SessionPool {
 
 func buildSessionClient(proxy *url.URL, pool *SessionPool) *http.Client {
 	dialer := &net.Dialer{Timeout: 3 * time.Second, KeepAlive: 30 * time.Second}
-	dial := dialer.DialContext
+	dial := func(ctx context.Context, network, addr string) (net.Conn, error) {
+		conn, err := dialer.DialContext(ctx, network, addr)
+		if err != nil {
+			return nil, err
+		}
+		outboundCounter("dc_dials").Add(1)
+		return wireConn{conn, outboundCounter("dc_wire")}, nil
+	}
+	tlsConfig := &tls.Config{ClientSessionCache: pool.tlsCache, CurvePreferences: []tls.CurveID{tls.X25519}}
 	if pool.dial != nil {
 		dial = pool.dial
+		tlsConfig.CurvePreferences = nil
 	}
 	transport := &http.Transport{
 		Proxy:               http.ProxyURL(proxy),
@@ -175,7 +185,7 @@ func buildSessionClient(proxy *url.URL, pool *SessionPool) *http.Client {
 		ForceAttemptHTTP2:   true,
 		DisableCompression:  true,
 		TLSHandshakeTimeout: 3 * time.Second,
-		TLSClientConfig:     &tls.Config{ClientSessionCache: pool.tlsCache},
+		TLSClientConfig:     tlsConfig,
 		OnProxyConnectResponse: func(_ context.Context, _ *url.URL, _ *http.Request, res *http.Response) error {
 			if res.StatusCode != http.StatusOK {
 				return fmt.Errorf("proxy answered %s", res.Status)
@@ -184,13 +194,30 @@ func buildSessionClient(proxy *url.URL, pool *SessionPool) *http.Client {
 		},
 		HTTP2: &http.HTTP2Config{
 			MaxDecoderHeaderTableSize: 64 << 10,
-			MaxReceiveBufferPerStream: 32 << 10,
+			MaxReceiveBufferPerStream: 8 << 10,
 			SendPingTimeout:           30 * time.Second,
 			PingTimeout:               2 * time.Second,
 		},
 		IdleConnTimeout: 90 * time.Second,
 	}
 	return &http.Client{Transport: transport}
+}
+
+type wireConn struct {
+	net.Conn
+	n *atomic.Int64
+}
+
+func (c wireConn) Read(p []byte) (int, error) {
+	n, err := c.Conn.Read(p)
+	c.n.Add(int64(n))
+	return n, err
+}
+
+func (c wireConn) Write(p []byte) (int, error) {
+	n, err := c.Conn.Write(p)
+	c.n.Add(int64(n))
+	return n, err
 }
 
 func (p *SessionPool) pick() *Session {
