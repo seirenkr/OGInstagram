@@ -55,3 +55,16 @@ func TestProxyTransportResumesTLSAcrossClients(t *testing.T) {
 		}
 	}
 }
+
+func TestProxyRefusalKeepsStatusCode(t *testing.T) {
+	gateway := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(552)
+	}))
+	defer gateway.Close()
+	proxy, _ := url.Parse(gateway.URL)
+	client := buildSessionClient(proxy, &SessionPool{})
+	defer client.CloseIdleConnections()
+	if _, err := client.Get("https://example.invalid/"); err == nil || !strings.Contains(err.Error(), "proxy answered 552") {
+		t.Fatalf("error = %v", err)
+	}
+}

@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/tls"
+	"fmt"
 	"log/slog"
 	"math"
 	"math/rand/v2"
@@ -175,6 +176,12 @@ func buildSessionClient(proxy *url.URL, pool *SessionPool) *http.Client {
 		DisableCompression:  true,
 		TLSHandshakeTimeout: 3 * time.Second,
 		TLSClientConfig:     &tls.Config{ClientSessionCache: pool.tlsCache},
+		OnProxyConnectResponse: func(_ context.Context, _ *url.URL, _ *http.Request, res *http.Response) error {
+			if res.StatusCode != http.StatusOK {
+				return fmt.Errorf("proxy answered %s", res.Status)
+			}
+			return nil
+		},
 		HTTP2: &http.HTTP2Config{
 			MaxDecoderHeaderTableSize: 64 << 10,
 			MaxReceiveBufferPerStream: 32 << 10,

@@ -22,8 +22,8 @@ const (
 	// Elias gamma bitmap for 200,000 loaded resources so GraphQL omits extensions.sr_payload.
 	haveAllResources = "w00MR0"
 
-	proxyGateEndpoint = "gw.dataimpulse.com:823"
-	proxyCountry      = "us"
+	proxyGateEndpoint = "us-east.gw.rayobyte.com:8000"
+	proxyCountry      = "US"
 	proxySessionCount = 10
 
 	transientErrorCacheSeconds = 60
@@ -197,8 +197,8 @@ func (cfg Config) validate() error {
 }
 
 func proxyURL(user, pass, sessionID string) *url.URL {
-	username := user + "__cr." + proxyCountry + ";sessid." + sessionID
-	return &url.URL{Scheme: "http", User: url.UserPassword(username, pass), Host: proxyGateEndpoint}
+	password := pass + "-country-" + proxyCountry + "-session-" + sessionID
+	return &url.URL{Scheme: "http", User: url.UserPassword(user, password), Host: proxyGateEndpoint}
 }
 
 func newSessionID() string {

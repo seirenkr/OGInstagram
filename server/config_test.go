@@ -44,8 +44,8 @@ func TestProductionConfigurationRejectsIncompleteTrustAndCredentials(t *testing.
 }
 
 func TestProxyURLRoundTripsCredentials(t *testing.T) {
-	u := proxyURL("user;x", "pass word", "abc")
-	if pass, _ := u.User.Password(); u.User.Username() != "user;x__cr.us;sessid.abc" || pass != "pass word" {
+	u := proxyURL("user-dc", "pass word", "abc")
+	if pass, _ := u.User.Password(); u.User.Username() != "user-dc" || pass != "pass word-country-US-session-abc" {
 		t.Fatalf("proxy credentials = %q", u.User)
 	}
 }
